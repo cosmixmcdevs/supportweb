@@ -608,6 +608,61 @@ app.patch('/api/admin/roles/:id', requireUser, requireOwner, asyncRoute(async (r
   res.json({ ok: true });
 }));
 
+app.delete('/api/admin/roles/:id', requireUser, requireOwner, asyncRoute(async (req, res) => {
+  const roleId = Number(req.params.id);
+  if (!Number.isSafeInteger(roleId) || roleId < 1) {
+    return res.status(400).json({ error: 'Choose a valid role.' });
+  }
+
+  const connection = await pool.getConnection();
+  let deletedRole;
+  let reassignedUserCount;
+  try {
+    await connection.beginTransaction();
+    const [[role]] = await connection.query(
+      'SELECT id, name, can_manage_tickets, is_owner, is_default FROM support_roles WHERE id = ? FOR UPDATE',
+      [roleId],
+    );
+    if (!role) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Role not found.' });
+    }
+    if (role.is_owner || role.is_default) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'The built-in Owner and Member roles cannot be deleted.' });
+    }
+
+    const [[memberRole]] = await connection.query(
+      'SELECT id FROM support_roles WHERE is_default = 1 LIMIT 1 FOR UPDATE',
+    );
+    if (!memberRole) throw new Error('The default Member role is missing.');
+
+    const [reassignment] = await connection.query(
+      'UPDATE support_users SET role_id = ? WHERE role_id = ?',
+      [memberRole.id, roleId],
+    );
+    reassignedUserCount = reassignment.affectedRows;
+    await connection.query('DELETE FROM support_roles WHERE id = ?', [roleId]);
+    await connection.commit();
+    deletedRole = role;
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+
+  logAudit('staff_role.deleted', {
+    roleId,
+    roleName: deletedRole.name,
+    canManageTickets: Boolean(deletedRole.can_manage_tickets),
+    reassignedUserCount,
+    actorUserId: req.user.id,
+    actorUsername: req.user.username,
+  });
+  res.json({ ok: true, reassignedUserCount });
+}));
+
 app.get('/api/admin/users', requireUser, requireOwner, asyncRoute(async (req, res) => {
   const [users] = await pool.query(`
     SELECT u.id, u.email, u.username, u.created_at, r.id AS role_id, r.name AS role_name, r.is_owner

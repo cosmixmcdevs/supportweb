@@ -16,9 +16,9 @@ A self-hosted support portal for CosmixMC with Minecraft-username accounts, priv
 
 The app creates its support tables and initial `Owner` and `Member` roles at startup. The configured database must already exist; the app does not create the Pterodactyl database allocation itself.
 
-Successful signups, logins, and logouts, ticket creation/replies/status changes, role creation/assignment, and owner-account changes are written as `[AUDIT]` JSON lines to the server console. Passwords and ticket message contents are never included. Pterodactyl retains these lines according to its server log settings.
+Successful signups, logins, and logouts, ticket creation/replies/status changes, role creation/edits/deletions/assignments, and owner-account changes are written as `[AUDIT]` JSON lines to the server console. Passwords and ticket message contents are never included. Pterodactyl retains these lines according to its server log settings.
 
-Owners can edit a custom staff role after creating it: change its name and ticket-management permission in Staff & roles. Changes apply immediately to every account with that role. The built-in Owner and Member roles are protected.
+Owners can edit or delete custom staff roles in Staff & roles. Edits apply immediately to every account with that role. Deleting a role moves its assigned accounts to the default Member role. The built-in Owner and Member roles are protected.
 
 Signed-in users can choose someone from the ping selector or type `@MinecraftName` in a ticket message. Customers can ping staff; staff can ping other staff and the non-staff creator of the current ticket, but cannot ping unrelated players. Mentions match usernames without regard to case. The selector refreshes every 15 seconds so role changes update the available recipients. Pings, mentions, ticket replies, and status changes create private in-app notifications. The notification bell refreshes every 20 seconds while the user is signed in; opening a notification marks it read and opens its ticket.
 
@@ -44,4 +44,4 @@ For a new account, the command generates and prints a one-time temporary passwor
 npm run owner:add -- owner@example.com MinecraftName 'a-long-password'
 ```
 
-Only this command can grant the Owner role. Owners can create staff roles, choose whether each role can manage tickets, and assign those roles to registered accounts. Account usernames must be valid Minecraft Java-style names (3–16 letters, numbers, or underscores); email addresses are used only for sign-in and account administration.
+Only this command can grant the Owner role. Owners can create, edit, and delete staff roles, choose whether each role can manage tickets, and assign those roles to registered accounts. Deleting a custom role moves its accounts to Member. Account usernames must be valid Minecraft Java-style names (3–16 letters, numbers, or underscores); email addresses are used only for sign-in and account administration.

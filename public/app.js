@@ -524,7 +524,10 @@ async function renderRoles(editingRoleId = null) {
         </form>
         <div class="role-grid">${roles.map((role) => `<article class="role-card">
           <div class="role-card-heading"><strong>${escapeHtml(role.name)} ${role.is_owner ? '<span class="message-role">Owner</span>' : ''}</strong>
-            ${role.is_owner || role.is_default ? '' : `<button class="ghost-btn role-edit-button" type="button" data-edit-role="${escapeHtml(role.id)}">Edit</button>`}
+            ${role.is_owner || role.is_default ? '' : `<div class="role-card-actions">
+              <button class="ghost-btn role-edit-button" type="button" data-edit-role="${escapeHtml(role.id)}">Edit</button>
+              <button class="danger-btn role-delete-button" type="button" data-delete-role="${escapeHtml(role.id)}" data-role-name="${escapeHtml(role.name)}" data-role-member-count="${escapeHtml(role.member_count)}">Delete</button>
+            </div>`}
           </div>
           <small>${role.is_owner ? 'Full access to tickets and staff roles.' : role.is_default ? 'Standard player account.' : role.can_manage_tickets ? 'Can manage tickets' : 'No staff permissions'}</small>
           <div class="role-count">${escapeHtml(role.member_count)} ${Number(role.member_count) === 1 ? 'member' : 'members'}</div>
@@ -568,6 +571,25 @@ async function renderRoles(editingRoleId = null) {
     });
     app.querySelectorAll('[data-edit-role]').forEach((button) => {
       button.addEventListener('click', () => renderRoles(button.dataset.editRole));
+    });
+    app.querySelectorAll('[data-delete-role]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const memberCount = Number(button.dataset.roleMemberCount);
+        const accountText = memberCount === 1 ? '1 assigned account' : `${memberCount} assigned accounts`;
+        if (!confirm(`Delete the "${button.dataset.roleName}" role? ${accountText} will be moved to Member.`)) return;
+
+        button.disabled = true;
+        try {
+          await api(`/api/admin/roles/${encodeURIComponent(button.dataset.deleteRole)}`, {
+            method: 'DELETE',
+          });
+          showToast('Staff role deleted. Assigned accounts were moved to Member.');
+          await renderRoles();
+        } catch (error) {
+          showToast(error.message, true);
+          button.disabled = false;
+        }
+      });
     });
     app.querySelectorAll('[data-cancel-role-edit]').forEach((button) => {
       button.addEventListener('click', () => renderRoles());
