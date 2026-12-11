@@ -594,7 +594,12 @@ app.patch('/api/admin/users/:id/role', requireUser, requireOwner, asyncRoute(asy
 
 app.use(express.static(path.join(__dirname, 'public'), {
   extensions: ['html'],
-  maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0,
+  maxAge: 0,
+  setHeaders(res, filePath) {
+    if (['index.html', 'app.js', 'styles.css'].includes(path.basename(filePath))) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+  },
 }));
 
 app.use((req, res) => res.status(404).json({ error: 'Not found.' }));
