@@ -20,7 +20,7 @@ Successful signups, logins, and logouts, ticket creation/replies/status changes,
 
 Owners can edit or delete custom staff roles in Staff & roles. Edits apply immediately to every account with that role. Deleting a role moves its assigned accounts to the default Member role. The built-in Owner and Member roles are protected.
 
-Signed-in users can choose someone from the ping selector or type `@MinecraftName` in a ticket message. Customers can ping staff; staff can ping other staff and the non-staff creator of the current ticket, but cannot ping unrelated players. Mentions match usernames without regard to case. The selector refreshes every 15 seconds so role changes update the available recipients. Pings, mentions, ticket replies, and status changes create private in-app notifications. The notification bell refreshes every 20 seconds while the user is signed in; opening a notification marks it read and opens its ticket.
+Signed-in users can choose someone from the ping selector or type `@` in a ticket message to open a menu of eligible users. Customers can ping staff; staff can ping other staff and the non-staff creator of the current ticket, but cannot ping unrelated players. Mentions match usernames without regard to case. The selector refreshes every 15 seconds so role changes update the available recipients. Pings, mentions, ticket replies, and status changes create private in-app notifications. The notification bell refreshes every 20 seconds while the user is signed in; opening a notification marks it read and opens its ticket.
 
 Ping validation and delivery are isolated in `pings.js`; notification persistence and read-state handling are in `notifications.js`.
 

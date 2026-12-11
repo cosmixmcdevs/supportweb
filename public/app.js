@@ -162,11 +162,12 @@ async function refreshPingableUsers(select, ticketId, placeholder) {
     const selectedUserId = select.value;
     select.innerHTML = `<option value="">${escapeHtml(placeholder)}</option>${users.map((user) => {
       const description = user.kind === 'ticket_creator' ? 'Ticket creator' : user.role_name;
-      return `<option value="${escapeHtml(user.id)}">${escapeHtml(user.username)} · ${escapeHtml(description)}</option>`;
+      return `<option value="${escapeHtml(user.id)}" data-username="${escapeHtml(user.username)}" data-role="${escapeHtml(description)}">${escapeHtml(user.username)} · ${escapeHtml(description)}</option>`;
     }).join('')}`;
     if (users.some((user) => String(user.id) === selectedUserId)) {
       select.value = selectedUserId;
     }
+    select.dispatchEvent(new Event('pingable-users-updated'));
   } catch (error) {
     if (select.isConnected && error.message !== 'Please log in to continue.') {
       showToast(error.message, true);
@@ -179,6 +180,109 @@ function watchPingableUsers(select, ticketId, placeholder) {
   const refresh = () => refreshPingableUsers(select, ticketId, placeholder);
   select.addEventListener('focus', refresh);
   pingableUsersRefreshTimer = window.setInterval(refresh, 15000);
+}
+
+function attachMentionSuggestions(textarea, select) {
+  if (!textarea || !select) return;
+  const menu = textarea.parentElement.querySelector('.mention-menu');
+  if (!menu) return;
+  let activeIndex = 0;
+  let mentionStart = null;
+
+  function closeMenu() {
+    menu.hidden = true;
+    menu.innerHTML = '';
+    mentionStart = null;
+    textarea.removeAttribute('aria-activedescendant');
+    textarea.setAttribute('aria-expanded', 'false');
+  }
+
+  function setActiveOption(options) {
+    options.forEach((option, index) => {
+      const active = index === activeIndex;
+      option.classList.toggle('is-active', active);
+      option.setAttribute('aria-selected', String(active));
+    });
+    const activeOption = options[activeIndex];
+    if (activeOption) {
+      textarea.setAttribute('aria-activedescendant', activeOption.id);
+      activeOption.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function renderMenu() {
+    const cursor = textarea.selectionStart;
+    const precedingText = textarea.value.slice(0, cursor);
+    const match = precedingText.match(/(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_]*)$/);
+    if (!match) {
+      closeMenu();
+      return;
+    }
+
+    mentionStart = cursor - match[1].length - 1;
+    const query = match[1].toLowerCase();
+    const matches = [...select.options]
+      .filter((option) => option.value && option.dataset.username)
+      .filter((option) => option.dataset.username.toLowerCase().startsWith(query))
+      .slice(0, 8);
+
+    menu.innerHTML = matches.length
+      ? matches.map((option, index) => `
+        <button class="mention-suggestion" type="button" role="option" aria-selected="false"
+          id="mention-option-${index}" data-mention-index="${index}" data-mention-name="${escapeHtml(option.dataset.username)}">
+          <strong>${escapeHtml(option.dataset.username)}</strong><span>${escapeHtml(option.dataset.role)}</span>
+        </button>`).join('')
+      : '<div class="mention-empty">No pingable users match.</div>';
+    menu.hidden = false;
+    textarea.setAttribute('aria-expanded', 'true');
+    activeIndex = 0;
+    setActiveOption([...menu.querySelectorAll('[data-mention-index]')]);
+  }
+
+  function chooseOption(option) {
+    if (mentionStart === null) return;
+    const username = option.dataset.mentionName;
+    const cursor = textarea.selectionStart;
+    const after = textarea.value.slice(cursor);
+    const insertion = `@${username}${/^\s/.test(after) ? '' : ' '}`;
+    textarea.value = `${textarea.value.slice(0, mentionStart)}${insertion}${after}`;
+    const nextCursor = mentionStart + insertion.length;
+    textarea.focus();
+    textarea.setSelectionRange(nextCursor, nextCursor);
+    closeMenu();
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  textarea.addEventListener('input', renderMenu);
+  textarea.addEventListener('keyup', (event) => {
+    if (event.key === 'Escape' || (!menu.hidden && ['ArrowDown', 'ArrowUp'].includes(event.key))) return;
+    renderMenu();
+  });
+  textarea.addEventListener('click', renderMenu);
+  textarea.addEventListener('blur', () => window.setTimeout(closeMenu, 100));
+  textarea.addEventListener('keydown', (event) => {
+    if (menu.hidden) return;
+    const options = [...menu.querySelectorAll('[data-mention-index]')];
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeMenu();
+    } else if (options.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      event.preventDefault();
+      activeIndex = (activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+      setActiveOption(options);
+    } else if (options.length && (event.key === 'Enter' || event.key === 'Tab')) {
+      event.preventDefault();
+      chooseOption(options[activeIndex]);
+    }
+  });
+  menu.addEventListener('mousedown', (event) => {
+    if (event.target.closest('[data-mention-index]')) event.preventDefault();
+  });
+  menu.addEventListener('click', (event) => {
+    const option = event.target.closest('[data-mention-index]');
+    if (option) chooseOption(option);
+  });
+  select.addEventListener('pingable-users-updated', renderMenu);
 }
 
 function renderAuth() {
@@ -364,7 +468,7 @@ async function renderNewTicket() {
     return;
   }
   const staffOptions = users.map((member) => `
-    <option value="${escapeHtml(member.id)}">${escapeHtml(member.username)} · ${escapeHtml(member.role_name)}</option>
+    <option value="${escapeHtml(member.id)}" data-username="${escapeHtml(member.username)}" data-role="${escapeHtml(member.role_name)}">${escapeHtml(member.username)} · ${escapeHtml(member.role_name)}</option>
   `).join('');
   setMain(`
     <div class="page-heading"><div><h1>New ticket</h1><p>Tell us what’s going on and our team will take a look.</p></div></div>
@@ -378,7 +482,7 @@ async function renderNewTicket() {
           <select id="ticket-staff-ping" name="assignedStaffId"><option value="">No specific staff member</option>${staffOptions}</select>
           <span class="field-hint">They’ll get an in-app notification and this ticket will be assigned to them.</span>
         </div>
-        <div class="field"><label for="ticket-message">How can we help?</label><textarea id="ticket-message" name="message" maxlength="5000" placeholder="Share the details that will help us understand your request…" required></textarea><span class="field-hint">Use @MinecraftName to ping a staff member. Please don’t include your password or other sensitive information.</span></div>
+        <div class="field"><label for="ticket-message">How can we help?</label><div class="mention-input-wrap"><textarea id="ticket-message" name="message" maxlength="5000" placeholder="Share the details that will help us understand your request…" aria-autocomplete="list" aria-controls="ticket-mention-menu" aria-expanded="false" autocomplete="off" required></textarea><div class="mention-menu" id="ticket-mention-menu" role="listbox" hidden></div></div><span class="field-hint">Type @ to choose a staff member to ping. Please don’t include your password or other sensitive information.</span></div>
         <div class="form-error" id="ticket-error"></div>
         <div class="reply-actions"><button class="ghost-btn" id="cancel-ticket" type="button">Cancel</button><button class="primary-btn" id="submit-ticket" type="submit">Submit ticket</button></div>
       </form>
@@ -387,6 +491,10 @@ async function renderNewTicket() {
     app.querySelector('#ticket-staff-ping'),
     null,
     'No specific staff member',
+  );
+  attachMentionSuggestions(
+    app.querySelector('#ticket-message'),
+    app.querySelector('#ticket-staff-ping'),
   );
   app.querySelector('#cancel-ticket').addEventListener('click', () => {
     state.page = 'tickets';
@@ -428,7 +536,7 @@ async function renderTicketDetail(ticketId) {
     const staffView = state.user.role.canManageTickets;
     const pingableUserOptions = users.map((user) => {
       const description = user.kind === 'ticket_creator' ? 'Ticket creator' : user.role_name;
-      return `<option value="${escapeHtml(user.id)}">${escapeHtml(user.username)} · ${escapeHtml(description)}</option>`;
+      return `<option value="${escapeHtml(user.id)}" data-username="${escapeHtml(user.username)}" data-role="${escapeHtml(description)}">${escapeHtml(user.username)} · ${escapeHtml(description)}</option>`;
     }).join('');
     setMain(`
       <section class="content-card ticket-detail">
@@ -449,7 +557,7 @@ async function renderTicketDetail(ticketId) {
           </article>`;
         }).join('')}</div>
         ${ticket.status === 'closed' && staffView ? '<div class="subtle closed-note">Reopen this ticket to reply.</div>' : `
-          <form class="reply-form" id="reply-form"><div class="field"><label for="reply-message">Your reply</label><textarea id="reply-message" name="message" maxlength="5000" placeholder="Add a message to this conversation…" required></textarea><span class="field-hint">Use @MinecraftName to ping ${staffView ? 'staff or this ticket’s creator' : 'a staff member'}.</span></div>
+          <form class="reply-form" id="reply-form"><div class="field"><label for="reply-message">Your reply</label><div class="mention-input-wrap"><textarea id="reply-message" name="message" maxlength="5000" placeholder="Add a message to this conversation…" aria-autocomplete="list" aria-controls="reply-mention-menu" aria-expanded="false" autocomplete="off" required></textarea><div class="mention-menu" id="reply-mention-menu" role="listbox" hidden></div></div><span class="field-hint">Type @ to choose ${staffView ? 'staff or this ticket’s creator' : 'a staff member'} to ping.</span></div>
           <div class="field reply-ping-field"><label for="reply-staff-ping">Ping someone on this ticket <span class="field-optional">(optional)</span></label><select id="reply-staff-ping" name="pingUserId"><option value="">No additional ping</option>${pingableUserOptions}</select><span class="field-hint">${staffView ? 'Staff can ping this ticket’s creator or another staff member.' : 'You can ping a staff member about this ticket.'}</span></div>
           <div class="reply-actions"><span class="form-error" id="reply-error">${ticket.status === 'closed' ? 'Replying will reopen this ticket.' : ''}</span><button class="primary-btn" id="reply-submit" type="submit">Send reply</button></div></form>`}
       </section>`);
@@ -457,6 +565,10 @@ async function renderTicketDetail(ticketId) {
       app.querySelector('#reply-staff-ping'),
       ticketId,
       'No additional ping',
+    );
+    attachMentionSuggestions(
+      app.querySelector('#reply-message'),
+      app.querySelector('#reply-staff-ping'),
     );
     app.querySelector('#ticket-back').addEventListener('click', (event) => {
       event.preventDefault();
