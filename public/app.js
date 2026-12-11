@@ -61,10 +61,10 @@ function updateTopbar() {
   topbarActions.innerHTML = state.user
     ? `<span class="top-user">Signed in as <strong>${escapeHtml(state.user.username)}</strong></span>
        <button class="ghost-btn device-notifications-button" id="device-notifications-button" type="button"
-         aria-label="${state.pushEnabled ? 'Device alerts enabled' : 'Enable device alerts'}"
-         title="${state.pushEnabled ? 'Device alerts enabled' : 'Enable device alerts'}" ${state.pushEnabled ? 'disabled' : ''}>
-         <span class="device-label">${state.pushEnabled ? 'Device alerts on' : 'Enable device alerts'}</span>
-         <span class="device-short-label">${state.pushEnabled ? 'On' : 'Push'}</span>
+         aria-label="${state.pushEnabled ? 'Notifications enabled' : 'Enable notifications'}"
+         title="${state.pushEnabled ? 'Notifications enabled' : 'Enable notifications'}" ${state.pushEnabled ? 'disabled' : ''}>
+         <span class="device-label">${state.pushEnabled ? 'Notifications on' : 'Enable notifications'}</span>
+         <span class="device-short-label">${state.pushEnabled ? 'On' : 'Alerts'}</span>
        </button>
        <div class="notification-wrap ${state.notificationPanelOpen ? 'notification-open' : ''}">
          <button class="notification-button" id="notifications-button" type="button" aria-label="Notifications, ${state.unreadNotifications} unread" aria-expanded="${state.notificationPanelOpen}">
