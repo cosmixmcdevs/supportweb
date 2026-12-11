@@ -12,6 +12,7 @@ const state = {
   notificationPanelOpen: false,
 };
 let notificationPollTimer = null;
+let pingableUsersRefreshTimer = null;
 
 function escapeHtml(value = '') {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -147,7 +148,41 @@ function startNotificationPolling() {
   refreshNotifications();
 }
 
+function stopPingableUsersRefresh() {
+  window.clearInterval(pingableUsersRefreshTimer);
+  pingableUsersRefreshTimer = null;
+}
+
+async function refreshPingableUsers(select, ticketId, placeholder) {
+  if (!select.isConnected) return;
+  const query = ticketId ? `?ticketId=${encodeURIComponent(ticketId)}` : '';
+  try {
+    const { users } = await api(`/api/pingable-users${query}`);
+    if (!select.isConnected) return;
+    const selectedUserId = select.value;
+    select.innerHTML = `<option value="">${escapeHtml(placeholder)}</option>${users.map((user) => {
+      const description = user.kind === 'ticket_creator' ? 'Ticket creator' : user.role_name;
+      return `<option value="${escapeHtml(user.id)}">${escapeHtml(user.username)} · ${escapeHtml(description)}</option>`;
+    }).join('')}`;
+    if (users.some((user) => String(user.id) === selectedUserId)) {
+      select.value = selectedUserId;
+    }
+  } catch (error) {
+    if (select.isConnected && error.message !== 'Please log in to continue.') {
+      showToast(error.message, true);
+    }
+  }
+}
+
+function watchPingableUsers(select, ticketId, placeholder) {
+  stopPingableUsersRefresh();
+  const refresh = () => refreshPingableUsers(select, ticketId, placeholder);
+  select.addEventListener('focus', refresh);
+  pingableUsersRefreshTimer = window.setInterval(refresh, 15000);
+}
+
 function renderAuth() {
+  stopPingableUsersRefresh();
   updateTopbar();
   app.innerHTML = `
     <section class="auth-layout">
@@ -246,6 +281,7 @@ function renderSidebar() {
 }
 
 async function renderDashboard() {
+  stopPingableUsersRefresh();
   updateTopbar();
   app.innerHTML = `<div class="app-layout">${renderSidebar()}<section class="main-panel"><div class="loading-state"><span class="spinner"></span><span>Loading your support workspace…</span></div></section></div>`;
   app.querySelectorAll('[data-page]').forEach((button) => {
@@ -320,14 +356,14 @@ async function renderTickets(staffView) {
 }
 
 async function renderNewTicket() {
-  let staff;
+  let users;
   try {
-    ({ staff } = await api('/api/staff'));
+    ({ users } = await api('/api/pingable-users'));
   } catch (error) {
     setMain(`<div class="content-card empty-state"><h3>Ticket form couldn’t load</h3><p>${escapeHtml(error.message)}</p></div>`);
     return;
   }
-  const staffOptions = staff.map((member) => `
+  const staffOptions = users.map((member) => `
     <option value="${escapeHtml(member.id)}">${escapeHtml(member.username)} · ${escapeHtml(member.role_name)}</option>
   `).join('');
   setMain(`
@@ -347,6 +383,11 @@ async function renderNewTicket() {
         <div class="reply-actions"><button class="ghost-btn" id="cancel-ticket" type="button">Cancel</button><button class="primary-btn" id="submit-ticket" type="submit">Submit ticket</button></div>
       </form>
     </section>`);
+  watchPingableUsers(
+    app.querySelector('#ticket-staff-ping'),
+    null,
+    'No specific staff member',
+  );
   app.querySelector('#cancel-ticket').addEventListener('click', () => {
     state.page = 'tickets';
     renderDashboard();
@@ -378,15 +419,17 @@ async function renderNewTicket() {
 }
 
 async function renderTicketDetail(ticketId) {
+  stopPingableUsersRefresh();
   try {
-    const [{ ticket, messages }, { staff }] = await Promise.all([
+    const [{ ticket, messages }, { users }] = await Promise.all([
       api(`/api/tickets/${encodeURIComponent(ticketId)}`),
-      api('/api/staff'),
+      api(`/api/pingable-users?ticketId=${encodeURIComponent(ticketId)}`),
     ]);
     const staffView = state.user.role.canManageTickets;
-    const staffOptions = staff.map((member) => `
-      <option value="${escapeHtml(member.id)}">${escapeHtml(member.username)} · ${escapeHtml(member.role_name)}</option>
-    `).join('');
+    const pingableUserOptions = users.map((user) => {
+      const description = user.kind === 'ticket_creator' ? 'Ticket creator' : user.role_name;
+      return `<option value="${escapeHtml(user.id)}">${escapeHtml(user.username)} · ${escapeHtml(description)}</option>`;
+    }).join('');
     setMain(`
       <section class="content-card ticket-detail">
         <div class="detail-top">
@@ -406,10 +449,15 @@ async function renderTicketDetail(ticketId) {
           </article>`;
         }).join('')}</div>
         ${ticket.status === 'closed' && staffView ? '<div class="subtle closed-note">Reopen this ticket to reply.</div>' : `
-          <form class="reply-form" id="reply-form"><div class="field"><label for="reply-message">Your reply</label><textarea id="reply-message" name="message" maxlength="5000" placeholder="Add a message to this conversation…" required></textarea><span class="field-hint">Use @MinecraftName to ping a staff member.</span></div>
-          <div class="field reply-ping-field"><label for="reply-staff-ping">Ping a staff member <span class="field-optional">(optional)</span></label><select id="reply-staff-ping" name="pingStaffId"><option value="">No additional staff ping</option>${staffOptions}</select></div>
+          <form class="reply-form" id="reply-form"><div class="field"><label for="reply-message">Your reply</label><textarea id="reply-message" name="message" maxlength="5000" placeholder="Add a message to this conversation…" required></textarea><span class="field-hint">Use @MinecraftName to ping ${staffView ? 'staff or this ticket’s creator' : 'a staff member'}.</span></div>
+          <div class="field reply-ping-field"><label for="reply-staff-ping">Ping someone on this ticket <span class="field-optional">(optional)</span></label><select id="reply-staff-ping" name="pingUserId"><option value="">No additional ping</option>${pingableUserOptions}</select><span class="field-hint">${staffView ? 'Staff can ping this ticket’s creator or another staff member.' : 'You can ping a staff member about this ticket.'}</span></div>
           <div class="reply-actions"><span class="form-error" id="reply-error">${ticket.status === 'closed' ? 'Replying will reopen this ticket.' : ''}</span><button class="primary-btn" id="reply-submit" type="submit">Send reply</button></div></form>`}
       </section>`);
+    watchPingableUsers(
+      app.querySelector('#reply-staff-ping'),
+      ticketId,
+      'No additional ping',
+    );
     app.querySelector('#ticket-back').addEventListener('click', (event) => {
       event.preventDefault();
       state.ticketId = null;
@@ -439,7 +487,7 @@ async function renderTicketDetail(ticketId) {
           method: 'POST',
           body: {
             ...Object.fromEntries(formData.entries()),
-            pingStaffId: formData.get('pingStaffId') || null,
+            pingUserId: formData.get('pingUserId') || null,
           },
         });
         await renderTicketDetail(ticketId);

@@ -13,7 +13,9 @@ const { logAudit } = require('./audit-log');
 const { createNotification } = require('./notifications');
 const {
   findPingableStaff,
-  notifyMentionedStaff,
+  findPingableUser,
+  findPingableUsers,
+  notifyMentionedUsers,
   pingStaff,
 } = require('./pings');
 const sessionStore = new MySQLSessionStore(pool);
@@ -195,6 +197,31 @@ app.get('/api/staff', requireUser, asyncRoute(async (req, res) => {
   res.json({ staff });
 }));
 
+app.get('/api/pingable-users', requireUser, asyncRoute(async (req, res) => {
+  const ticketId = req.query.ticketId ? Number(req.query.ticketId) : null;
+  if (req.query.ticketId && (!Number.isSafeInteger(ticketId) || ticketId < 1)) {
+    return res.status(400).json({ error: 'Choose a valid ticket.' });
+  }
+
+  if (ticketId) {
+    const [[ticket]] = await pool.query(
+      'SELECT user_id FROM support_tickets WHERE id = ?',
+      [ticketId],
+    );
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+    if (Number(ticket.user_id) !== Number(req.user.id) && !req.user.can_manage_tickets) {
+      return res.status(403).json({ error: 'You do not have access to this ticket.' });
+    }
+  }
+
+  const users = await findPingableUsers(pool, {
+    actorUserId: req.user.id,
+    canManageTickets: Boolean(req.user.can_manage_tickets),
+    ticketId,
+  });
+  res.json({ users });
+}));
+
 app.get('/api/notifications', requireUser, asyncRoute(async (req, res) => {
   const [notifications] = await pool.query(`
     SELECT n.id, n.ticket_id, n.type, n.message, n.created_at, n.read_at,
@@ -293,11 +320,12 @@ app.post('/api/tickets', requireUser, asyncRoute(async (req, res) => {
         context: 'new_ticket',
       });
     }
-    await notifyMentionedStaff(connection, {
+    await notifyMentionedUsers(connection, {
       message,
       actorUserId: req.user.id,
       actorUsername: req.user.username,
       ticketId: ticketResult.insertId,
+      canManageTickets: Boolean(req.user.can_manage_tickets),
       excludeUserIds: assignedStaffId ? [assignedStaffId] : [],
     });
     await connection.commit();
@@ -342,11 +370,15 @@ app.get('/api/tickets/:id', requireUser, asyncRoute(async (req, res) => {
 
 app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) => {
   const message = String(req.body.message || '').trim();
-  const pingStaffId = req.body.pingStaffId ? Number(req.body.pingStaffId) : null;
+  const rawPingUserId = req.body.pingUserId ?? req.body.pingStaffId;
+  const pingUserId = rawPingUserId ? Number(rawPingUserId) : null;
   if (message.length < 1 || message.length > 5000) {
     return res.status(400).json({ error: 'Your reply must be between 1 and 5,000 characters.' });
   }
-  const [rows] = await pool.query('SELECT user_id, status FROM support_tickets WHERE id = ?', [req.params.id]);
+  const [rows] = await pool.query(
+    'SELECT user_id, assigned_staff_id, status FROM support_tickets WHERE id = ?',
+    [req.params.id],
+  );
   const ticket = rows[0];
   if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
   const isCustomer = Number(ticket.user_id) === Number(req.user.id);
@@ -356,17 +388,15 @@ app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) =
   if (ticket.status === 'closed' && !isCustomer) {
     return res.status(400).json({ error: 'Reopen this ticket before replying.' });
   }
-  if (pingStaffId !== null) {
-    if (!Number.isSafeInteger(pingStaffId) || pingStaffId < 1 || pingStaffId === Number(req.user.id)) {
-      return res.status(400).json({ error: 'Choose another valid staff member to ping.' });
-    }
-    const staff = await findPingableStaff(pool, pingStaffId);
-    if (!staff) return res.status(400).json({ error: 'That user is not an active staff member.' });
+  const pingTarget = pingUserId === null ? null : await findPingableUser(pool, {
+    userId: pingUserId,
+    actorUserId: req.user.id,
+    canManageTickets: Boolean(req.user.can_manage_tickets),
+    ticketId: Number(req.params.id),
+  });
+  if (pingUserId !== null && !pingTarget) {
+    return res.status(400).json({ error: 'That user is not someone you can ping on this ticket.' });
   }
-  const [[ticketDetails]] = await pool.query(
-    'SELECT assigned_staff_id FROM support_tickets WHERE id = ?',
-    [req.params.id],
-  );
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
@@ -379,8 +409,8 @@ app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) =
       [isCustomer && ticket.status === 'closed' ? 'open' : ticket.status, req.params.id],
     );
     const recipients = new Map();
-    if (isCustomer && ticketDetails.assigned_staff_id) {
-      recipients.set(Number(ticketDetails.assigned_staff_id), {
+    if (isCustomer && ticket.assigned_staff_id) {
+      recipients.set(Number(ticket.assigned_staff_id), {
         type: 'ticket_reply',
         message: 'A customer replied to a ticket assigned to you.',
       });
@@ -390,10 +420,13 @@ app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) =
         message: `${req.user.username} replied to your ticket.`,
       });
     }
-    if (pingStaffId) {
-      recipients.set(pingStaffId, {
-        type: 'staff_ping',
-        staffPing: true,
+    if (pingTarget) {
+      recipients.set(Number(pingTarget.id), {
+        type: pingTarget.kind === 'staff' ? 'staff_ping' : 'ticket_ping',
+        staffPing: pingTarget.kind === 'staff',
+        message: pingTarget.kind === 'staff'
+          ? `${req.user.username} pinged you on a ticket.`
+          : `${req.user.username} pinged you in your ticket.`,
       });
     }
     for (const [recipientUserId, notification] of recipients) {
@@ -410,15 +443,17 @@ app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) =
           recipientUserId,
           actorUserId: req.user.id,
           ticketId: Number(req.params.id),
-          ...notification,
+          type: notification.type,
+          message: notification.message,
         });
       }
     }
-    await notifyMentionedStaff(connection, {
+    await notifyMentionedUsers(connection, {
       message,
       actorUserId: req.user.id,
       actorUsername: req.user.username,
       ticketId: Number(req.params.id),
+      canManageTickets: Boolean(req.user.can_manage_tickets),
       excludeUserIds: [...recipients.keys()],
     });
     await connection.commit();

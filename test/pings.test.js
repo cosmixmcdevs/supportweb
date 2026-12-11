@@ -2,9 +2,11 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   extractMentionedUsernames,
-  findMentionedStaff,
+  findMentionedUsers,
   findPingableStaff,
-  notifyMentionedStaff,
+  findPingableUsers,
+  findPingableUser,
+  notifyMentionedUsers,
   pingStaff,
 } = require('../pings');
 
@@ -64,31 +66,108 @@ test('sends a new-ticket ping through the notification store', async () => {
   ]);
 });
 
-test('looks up mentioned ticket staff and excludes the message author', async () => {
-  let queryValues;
+test('customers can ping staff but cannot ping unrelated non-staff accounts', async () => {
+  const queries = [];
   const database = {
     async query(sql, values) {
-      assert.match(sql, /r\.can_manage_tickets = 1/);
-      queryValues = values;
-      return [[{ id: 8, username: 'ModName', role_name: 'Moderator' }]];
+      queries.push({ sql, values });
+      return [[{
+        id: 8,
+        username: 'ModName',
+        role_name: 'Moderator',
+        can_manage_tickets: 1,
+      }]];
     },
   };
 
-  const staff = await findMentionedStaff(database, 'Please help, @ModName!', 3);
-
-  assert.deepEqual(staff, [{ id: 8, username: 'ModName', role_name: 'Moderator' }]);
-  assert.deepEqual(queryValues, [3, 'modname']);
-  assert.deepEqual(await findMentionedStaff(database, 'No mention here', 3), []);
+  const users = await findPingableUsers(database, {
+    actorUserId: 3,
+    canManageTickets: false,
+    ticketId: 44,
+  });
+  assert.deepEqual(users.map((user) => user.kind), ['staff']);
+  assert.equal(queries.length, 1);
+  assert.equal(await findPingableUser(database, {
+    userId: 9,
+    actorUserId: 3,
+    canManageTickets: false,
+    ticketId: 44,
+  }), null);
 });
 
-test('sends in-app mention notifications and skips explicitly pinged staff', async () => {
+test('staff can ping only the non-staff creator of the current ticket', async () => {
+  const database = {
+    async query(sql, values) {
+      if (sql.includes('FROM support_tickets t')) {
+        assert.deepEqual(values, [44, 2]);
+        return [[{
+          id: 3,
+          username: 'TicketPlayer',
+          role_name: 'Member',
+          can_manage_tickets: 0,
+        }]];
+      }
+      return [[{
+        id: 8,
+        username: 'OtherStaff',
+        role_name: 'Moderator',
+        can_manage_tickets: 1,
+      }]];
+    },
+  };
+
+  const users = await findPingableUsers(database, {
+    actorUserId: 2,
+    canManageTickets: true,
+    ticketId: 44,
+  });
+  assert.deepEqual(users.map((user) => user.kind), ['staff', 'ticket_creator']);
+
+  const creator = await findPingableUser(database, {
+    userId: 3,
+    actorUserId: 2,
+    canManageTickets: true,
+    ticketId: 44,
+  });
+  assert.equal(creator.kind, 'ticket_creator');
+
+  assert.equal(await findPingableUser(database, {
+    userId: 9,
+    actorUserId: 2,
+    canManageTickets: true,
+    ticketId: 44,
+  }), null);
+});
+
+test('only resolves mentioned users from the actor ticket-specific ping list', async () => {
+  const database = {
+    async query(sql) {
+      if (sql.includes('FROM support_tickets t')) {
+        return [[{ id: 3, username: 'TicketPlayer', role_name: 'Member', can_manage_tickets: 0 }]];
+      }
+      return [[{ id: 8, username: 'ModName', role_name: 'Moderator', can_manage_tickets: 1 }]];
+    },
+  };
+
+  const users = await findMentionedUsers(database, {
+    message: 'Please help @ModName and @TicketPlayer',
+    actorUserId: 2,
+    canManageTickets: true,
+    ticketId: 44,
+  });
+  assert.deepEqual(users.map((user) => user.username), ['ModName', 'TicketPlayer']);
+});
+
+test('sends in-app mention notifications and skips explicitly pinged users', async () => {
   const inserts = [];
   const connection = {
     async query(sql, values) {
+      if (sql.includes('FROM support_tickets t')) {
+        return [[{ id: 9, username: 'HelperName', role_name: 'Helper', can_manage_tickets: 0 }]];
+      }
       if (sql.includes('SELECT u.id, u.username')) {
         return [[
-          { id: 8, username: 'ModName', role_name: 'Moderator' },
-          { id: 9, username: 'HelperName', role_name: 'Helper' },
+          { id: 8, username: 'ModName', role_name: 'Moderator', can_manage_tickets: 1 },
         ]];
       }
       assert.match(sql, /INSERT INTO support_notifications/);
@@ -97,11 +176,12 @@ test('sends in-app mention notifications and skips explicitly pinged staff', asy
     },
   };
 
-  const notified = await notifyMentionedStaff(connection, {
+  const notified = await notifyMentionedUsers(connection, {
     message: '@ModName can you check this, @HelperName?',
     actorUserId: 3,
     actorUsername: 'PlayerName',
     ticketId: 44,
+    canManageTickets: true,
     excludeUserIds: [9],
   });
 
