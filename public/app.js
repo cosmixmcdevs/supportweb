@@ -342,7 +342,7 @@ async function renderNewTicket() {
           <select id="ticket-staff-ping" name="assignedStaffId"><option value="">No specific staff member</option>${staffOptions}</select>
           <span class="field-hint">They’ll get an in-app notification and this ticket will be assigned to them.</span>
         </div>
-        <div class="field"><label for="ticket-message">How can we help?</label><textarea id="ticket-message" name="message" maxlength="5000" placeholder="Share the details that will help us understand your request…" required></textarea><span class="field-hint">Please don’t include your password or other sensitive information.</span></div>
+        <div class="field"><label for="ticket-message">How can we help?</label><textarea id="ticket-message" name="message" maxlength="5000" placeholder="Share the details that will help us understand your request…" required></textarea><span class="field-hint">Use @MinecraftName to ping a staff member. Please don’t include your password or other sensitive information.</span></div>
         <div class="form-error" id="ticket-error"></div>
         <div class="reply-actions"><button class="ghost-btn" id="cancel-ticket" type="button">Cancel</button><button class="primary-btn" id="submit-ticket" type="submit">Submit ticket</button></div>
       </form>
@@ -406,7 +406,7 @@ async function renderTicketDetail(ticketId) {
           </article>`;
         }).join('')}</div>
         ${ticket.status === 'closed' && staffView ? '<div class="subtle closed-note">Reopen this ticket to reply.</div>' : `
-          <form class="reply-form" id="reply-form"><div class="field"><label for="reply-message">Your reply</label><textarea id="reply-message" name="message" maxlength="5000" placeholder="Add a message to this conversation…" required></textarea></div>
+          <form class="reply-form" id="reply-form"><div class="field"><label for="reply-message">Your reply</label><textarea id="reply-message" name="message" maxlength="5000" placeholder="Add a message to this conversation…" required></textarea><span class="field-hint">Use @MinecraftName to ping a staff member.</span></div>
           <div class="field reply-ping-field"><label for="reply-staff-ping">Ping a staff member <span class="field-optional">(optional)</span></label><select id="reply-staff-ping" name="pingStaffId"><option value="">No additional staff ping</option>${staffOptions}</select></div>
           <div class="reply-actions"><span class="form-error" id="reply-error">${ticket.status === 'closed' ? 'Replying will reopen this ticket.' : ''}</span><button class="primary-btn" id="reply-submit" type="submit">Send reply</button></div></form>`}
       </section>`);

@@ -20,7 +20,7 @@ Successful signups, logins, and logouts, ticket creation/replies/status changes,
 
 Owners can edit a custom staff role after creating it: change its name and ticket-management permission in Staff & roles. Changes apply immediately to every account with that role. The built-in Owner and Member roles are protected.
 
-Signed-in users can choose a staff member to ping while creating a ticket or replying. Pings and ticket replies/status changes create private in-app notifications for the relevant staff member or ticket owner. The notification bell refreshes every 20 seconds while the user is signed in; opening a notification marks it read and opens its ticket.
+Signed-in users can choose a staff member to ping or type `@MinecraftName` in the message while creating a ticket or replying. Mentions match staff usernames without regard to case. Pings, mentions, ticket replies, and status changes create private in-app notifications for the relevant staff member or ticket owner. The notification bell refreshes every 20 seconds while the user is signed in; opening a notification marks it read and opens its ticket.
 
 Ping validation and delivery are isolated in `pings.js`; notification persistence and read-state handling are in `notifications.js`.
 

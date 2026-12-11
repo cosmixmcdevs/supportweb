@@ -11,7 +11,11 @@ const MySQLSessionStore = require('./session-store');
 const { createOwnerAccount } = require('./owner-account');
 const { logAudit } = require('./audit-log');
 const { createNotification } = require('./notifications');
-const { findPingableStaff, pingStaff } = require('./pings');
+const {
+  findPingableStaff,
+  notifyMentionedStaff,
+  pingStaff,
+} = require('./pings');
 const sessionStore = new MySQLSessionStore(pool);
 
 const app = express();
@@ -289,6 +293,13 @@ app.post('/api/tickets', requireUser, asyncRoute(async (req, res) => {
         context: 'new_ticket',
       });
     }
+    await notifyMentionedStaff(connection, {
+      message,
+      actorUserId: req.user.id,
+      actorUsername: req.user.username,
+      ticketId: ticketResult.insertId,
+      excludeUserIds: assignedStaffId ? [assignedStaffId] : [],
+    });
     await connection.commit();
     logAudit('ticket.created', {
       ticketId: ticketResult.insertId,
@@ -403,6 +414,13 @@ app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) =
         });
       }
     }
+    await notifyMentionedStaff(connection, {
+      message,
+      actorUserId: req.user.id,
+      actorUsername: req.user.username,
+      ticketId: Number(req.params.id),
+      excludeUserIds: [...recipients.keys()],
+    });
     await connection.commit();
   } catch (error) {
     await connection.rollback();
