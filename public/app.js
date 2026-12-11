@@ -559,42 +559,42 @@ async function renderRoles(editingRoleId = null) {
             canManageTickets: form.has('canManageTickets'),
           },
         });
-        app.querySelectorAll('[data-edit-role]').forEach((button) => {
-          button.addEventListener('click', () => renderRoles(button.dataset.editRole));
-        });
-        app.querySelectorAll('[data-cancel-role-edit]').forEach((button) => {
-          button.addEventListener('click', () => renderRoles());
-        });
-        app.querySelectorAll('[data-role-edit-form]').forEach((form) => {
-          form.addEventListener('submit', async (event) => {
-            event.preventDefault();
-            const formData = new FormData(event.currentTarget);
-            const submitButton = form.querySelector('button[type="submit"]');
-            const errorNode = form.querySelector('[data-role-edit-error]');
-            submitButton.disabled = true;
-            errorNode.textContent = '';
-            try {
-              await api(`/api/admin/roles/${encodeURIComponent(form.dataset.roleEditForm)}`, {
-                method: 'PATCH',
-                body: {
-                  name: formData.get('name'),
-                  canManageTickets: formData.has('canManageTickets'),
-                },
-              });
-              showToast('Staff role updated.');
-              await renderRoles();
-            } catch (error) {
-              errorNode.textContent = error.message;
-              submitButton.disabled = false;
-            }
-          });
-        });
         showToast('Staff role created.');
         await renderRoles();
       } catch (error) {
         showToast(error.message, true);
         button.disabled = false;
       }
+    });
+    app.querySelectorAll('[data-edit-role]').forEach((button) => {
+      button.addEventListener('click', () => renderRoles(button.dataset.editRole));
+    });
+    app.querySelectorAll('[data-cancel-role-edit]').forEach((button) => {
+      button.addEventListener('click', () => renderRoles());
+    });
+    app.querySelectorAll('[data-role-edit-form]').forEach((form) => {
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const formData = new FormData(event.currentTarget);
+        const submitButton = form.querySelector('button[type="submit"]');
+        const errorNode = form.querySelector('[data-role-edit-error]');
+        submitButton.disabled = true;
+        errorNode.textContent = '';
+        try {
+          await api(`/api/admin/roles/${encodeURIComponent(form.dataset.roleEditForm)}`, {
+            method: 'PATCH',
+            body: {
+              name: formData.get('name'),
+              canManageTickets: formData.has('canManageTickets'),
+            },
+          });
+          showToast('Staff role updated.');
+          await renderRoles();
+        } catch (error) {
+          errorNode.textContent = error.message;
+          submitButton.disabled = false;
+        }
+      });
     });
     app.querySelectorAll('[data-user-role]').forEach((select) => {
       select.addEventListener('change', async () => {
