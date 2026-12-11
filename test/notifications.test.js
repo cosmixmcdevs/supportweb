@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createNotification } = require('../notifications');
+const { createNotification, notifyTicketStaff } = require('../notifications');
 
 function createDb() {
   const inserts = [];
@@ -40,4 +40,33 @@ test('does not create a self-notification', async () => {
 
   assert.equal(id, null);
   assert.equal(db.inserts.length, 0);
+});
+
+test('notifies ticket staff except the actor and explicitly excluded staff', async () => {
+  const inserts = [];
+  const db = {
+    async query(sql, values) {
+      if (/SELECT u\.id/.test(sql)) {
+        assert.deepEqual(values, [3]);
+        return [[{ id: 4 }, { id: 5 }, { id: 6 }]];
+      }
+      assert.match(sql, /INSERT INTO support_notifications/);
+      inserts.push(values);
+      return [{ insertId: inserts.length }];
+    },
+  };
+
+  const ids = await notifyTicketStaff(db, {
+    actorUserId: 3,
+    ticketId: 14,
+    type: 'ticket_created',
+    message: 'A new ticket was opened.',
+    excludeUserIds: [5],
+  });
+
+  assert.deepEqual(ids, [1, 2]);
+  assert.deepEqual(inserts, [
+    [4, 3, 14, 'ticket_created', 'A new ticket was opened.'],
+    [6, 3, 14, 'ticket_created', 'A new ticket was opened.'],
+  ]);
 });

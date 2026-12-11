@@ -10,7 +10,7 @@ const { pool, initializeDatabase } = require('./database');
 const MySQLSessionStore = require('./session-store');
 const { createOwnerAccount } = require('./owner-account');
 const { logAudit } = require('./audit-log');
-const { createNotification } = require('./notifications');
+const { createNotification, notifyTicketStaff } = require('./notifications');
 const {
   findPingableStaff,
   findPingableUser,
@@ -320,6 +320,13 @@ app.post('/api/tickets', requireUser, asyncRoute(async (req, res) => {
         context: 'new_ticket',
       });
     }
+    await notifyTicketStaff(connection, {
+      actorUserId: req.user.id,
+      ticketId: ticketResult.insertId,
+      type: 'ticket_created',
+      message: `${req.user.username} opened a new support ticket.`,
+      excludeUserIds: assignedStaffId ? [assignedStaffId] : [],
+    });
     await notifyMentionedUsers(connection, {
       message,
       actorUserId: req.user.id,
@@ -420,6 +427,14 @@ app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) =
         message: `${req.user.username} replied to your ticket.`,
       });
     }
+    if (isCustomer && !ticket.assigned_staff_id) {
+      await notifyTicketStaff(connection, {
+        actorUserId: req.user.id,
+        ticketId: Number(req.params.id),
+        type: 'ticket_reply',
+        message: `${req.user.username} replied to a support ticket.`,
+      });
+    }
     if (pingTarget) {
       recipients.set(Number(pingTarget.id), {
         type: pingTarget.kind === 'staff' ? 'staff_ping' : 'ticket_ping',
@@ -482,32 +497,72 @@ app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) =
   res.status(201).json({ ok: true });
 }));
 
-app.patch('/api/tickets/:id/status', requireUser, requireTicketManager, asyncRoute(async (req, res) => {
+app.patch('/api/tickets/:id/status', requireUser, asyncRoute(async (req, res) => {
   const status = String(req.body.status || '');
   if (!['open', 'in_progress', 'closed'].includes(status)) {
     return res.status(400).json({ error: 'Choose a valid ticket status.' });
   }
-  const [[ticket]] = await pool.query(
-    'SELECT id, user_id, status FROM support_tickets WHERE id = ?',
-    [req.params.id],
-  );
-  if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
-  if (ticket.status === status) return res.json({ ok: true });
+
   const connection = await pool.getConnection();
+  let ticket;
+  let isCustomerClosure;
   try {
     await connection.beginTransaction();
+    [[ticket]] = await connection.query(
+      'SELECT id, user_id, assigned_staff_id, status FROM support_tickets WHERE id = ? FOR UPDATE',
+      [req.params.id],
+    );
+    if (!ticket) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Ticket not found.' });
+    }
+    const isTicketOwner = Number(ticket.user_id) === Number(req.user.id);
+    const isStaff = Boolean(req.user.can_manage_tickets);
+    if (!isTicketOwner && !isStaff) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'You do not have access to this ticket.' });
+    }
+    isCustomerClosure = isTicketOwner && !isStaff;
+    if (isCustomerClosure && status !== 'closed') {
+      await connection.rollback();
+      return res.status(403).json({ error: 'You can close your ticket, but only staff can change it to another status.' });
+    }
+    if (ticket.status === status) {
+      await connection.commit();
+      return res.json({ ok: true });
+    }
+
     await connection.query('UPDATE support_tickets SET status = ? WHERE id = ?', [status, req.params.id]);
-    await createNotification(connection, {
-      recipientUserId: Number(ticket.user_id),
-      actorUserId: req.user.id,
-      ticketId: Number(req.params.id),
-      type: status === 'closed' ? 'ticket_closed' : ticket.status === 'closed' ? 'ticket_reopened' : 'ticket_status',
-      message: status === 'closed'
-        ? 'Staff closed your ticket.'
-        : status === 'open' && ticket.status === 'closed'
-          ? 'Staff reopened your ticket.'
-          : `Staff changed your ticket status to ${status.replace('_', ' ')}.`,
-    });
+    if (isCustomerClosure) {
+      if (ticket.assigned_staff_id) {
+        await createNotification(connection, {
+          recipientUserId: Number(ticket.assigned_staff_id),
+          actorUserId: req.user.id,
+          ticketId: Number(req.params.id),
+          type: 'ticket_closed',
+          message: `${req.user.username} closed their ticket.`,
+        });
+      } else {
+        await notifyTicketStaff(connection, {
+          actorUserId: req.user.id,
+          ticketId: Number(req.params.id),
+          type: 'ticket_closed',
+          message: `${req.user.username} closed their support ticket.`,
+        });
+      }
+    } else {
+      await createNotification(connection, {
+        recipientUserId: Number(ticket.user_id),
+        actorUserId: req.user.id,
+        ticketId: Number(req.params.id),
+        type: status === 'closed' ? 'ticket_closed' : ticket.status === 'closed' ? 'ticket_reopened' : 'ticket_status',
+        message: status === 'closed'
+          ? 'Staff closed your ticket.'
+          : status === 'open' && ticket.status === 'closed'
+            ? 'Staff reopened your ticket.'
+            : `Staff changed your ticket status to ${status.replace('_', ' ')}.`,
+      });
+    }
     await connection.commit();
   } catch (error) {
     await connection.rollback();
@@ -515,7 +570,7 @@ app.patch('/api/tickets/:id/status', requireUser, requireTicketManager, asyncRou
   } finally {
     connection.release();
   }
-  logAudit(status === 'closed' ? 'ticket.closed' : ticket.status === 'closed' ? 'ticket.reopened' : 'ticket.status_changed', {
+  logAudit(isCustomerClosure ? 'ticket.closed_by_customer' : status === 'closed' ? 'ticket.closed' : ticket.status === 'closed' ? 'ticket.reopened' : 'ticket.status_changed', {
     ticketId: Number(req.params.id),
     userId: req.user.id,
     username: req.user.username,

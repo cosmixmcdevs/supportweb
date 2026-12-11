@@ -80,6 +80,7 @@ function updateTopbar() {
         state.ticketId = button.dataset.ticketId;
         state.page = state.user.role.canManageTickets ? 'inbox' : 'tickets';
         state.notificationPanelOpen = false;
+        await refreshNotifications();
         await renderDashboard();
       } catch (error) {
         showToast(error.message, true);
@@ -147,6 +148,10 @@ function startNotificationPolling() {
   notificationPollTimer = window.setInterval(refreshNotifications, 20000);
   refreshNotifications();
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.user) refreshNotifications();
+});
 
 function stopPingableUsersRefresh() {
   window.clearInterval(pingableUsersRefreshTimer);
@@ -544,7 +549,8 @@ async function renderTicketDetail(ticketId) {
           <a class="back-link" id="ticket-back">← Back to ${staffView ? 'inbox' : 'my tickets'}</a>
           <div class="detail-title-row"><div><h2>#${escapeHtml(ticket.id)} · ${escapeHtml(ticket.subject)}</h2>
             <div class="detail-meta">${escapeHtml(ticket.customer_username)} · ${escapeHtml(ticket.category)} · ${escapeHtml(formatDate(ticket.created_at))}</div></div>
-            <span class="status status-${escapeHtml(ticket.status)}">${escapeHtml(statusLabel(ticket.status))}</span></div>
+            <div class="detail-status-actions"><span class="status status-${escapeHtml(ticket.status)}">${escapeHtml(statusLabel(ticket.status))}</span>
+              ${!staffView && ticket.status !== 'closed' ? '<button class="danger-btn" id="customer-close-ticket" type="button">Close ticket</button>' : ''}</div></div>
           ${staffView ? `<div class="field ticket-status-field"><label for="ticket-status">Update status</label><select id="ticket-status">
             ${['open', 'in_progress', 'closed'].map((status) => `<option value="${status}" ${status === ticket.status ? 'selected' : ''}>${escapeHtml(statusLabel(status))}</option>`).join('')}
           </select></div>` : ''}
@@ -556,6 +562,7 @@ async function renderTicketDetail(ticketId) {
             <div class="message-body">${escapeHtml(message.message)}</div>
           </article>`;
         }).join('')}</div>
+        ${ticket.status === 'closed' && !staffView ? '<div class="subtle closed-note">This ticket is closed. Reply below to reopen it.</div>' : ''}
         ${ticket.status === 'closed' && staffView ? '<div class="subtle closed-note">Reopen this ticket to reply.</div>' : `
           <form class="reply-form" id="reply-form"><div class="field"><label for="reply-message">Your reply</label><div class="mention-input-wrap"><textarea id="reply-message" name="message" maxlength="5000" placeholder="Add a message to this conversation…" aria-autocomplete="list" aria-controls="reply-mention-menu" aria-expanded="false" autocomplete="off" required></textarea><div class="mention-menu" id="reply-mention-menu" role="listbox" hidden></div></div><span class="field-hint">Type @ to choose ${staffView ? 'staff or this ticket’s creator' : 'a staff member'} to ping.</span></div>
           <div class="field reply-ping-field"><label for="reply-staff-ping">Ping someone on this ticket <span class="field-optional">(optional)</span></label><select id="reply-staff-ping" name="pingUserId"><option value="">No additional ping</option>${pingableUserOptions}</select><span class="field-hint">${staffView ? 'Staff can ping this ticket’s creator or another staff member.' : 'You can ping a staff member about this ticket.'}</span></div>
@@ -586,6 +593,21 @@ async function renderTicketDetail(ticketId) {
       } catch (error) {
         showToast(error.message, true);
         await renderTicketDetail(ticketId);
+      }
+    });
+    app.querySelector('#customer-close-ticket')?.addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        await api(`/api/tickets/${encodeURIComponent(ticketId)}/status`, {
+          method: 'PATCH',
+          body: { status: 'closed' },
+        });
+        await renderTicketDetail(ticketId);
+        showToast('Ticket closed.');
+      } catch (error) {
+        showToast(error.message, true);
+        button.disabled = false;
       }
     });
     app.querySelector('#reply-form')?.addEventListener('submit', async (event) => {
