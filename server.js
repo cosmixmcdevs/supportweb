@@ -12,6 +12,13 @@ const { createOwnerAccount } = require('./owner-account');
 const { logAudit } = require('./audit-log');
 const { createNotification, notifyTicketStaff } = require('./notifications');
 const {
+  configureWebPush,
+  getVapidPublicKey,
+  hashPushEndpoint,
+  isValidPushEndpoint,
+  startPushDelivery,
+} = require('./push-notifications');
+const {
   findPingableStaff,
   findPingableUser,
   findPingableUsers,
@@ -172,19 +179,50 @@ app.post('/api/auth/login', loginLimiter, asyncRoute(async (req, res) => {
   res.json({ user: publicUser(loggedInUser) });
 }));
 
-app.post('/api/auth/logout', requireUser, (req, res, next) => {
-  req.session.destroy((error) => {
-    if (error) return next(error);
-    logAudit('auth.logout', {
-      userId: req.user.id,
-      username: req.user.username,
-    });
-    res.clearCookie('cosmixmc.sid');
-    res.json({ ok: true });
+app.post('/api/auth/logout', requireUser, asyncRoute(async (req, res) => {
+  if (typeof req.body.pushEndpoint === 'string' && isValidPushEndpoint(req.body.pushEndpoint)) {
+    await pool.query(
+      'DELETE FROM support_push_subscriptions WHERE user_id = ? AND endpoint_hash = ?',
+      [req.user.id, hashPushEndpoint(req.body.pushEndpoint)],
+    );
+  }
+  await new Promise((resolve, reject) => {
+    req.session.destroy((error) => error ? reject(error) : resolve());
   });
-});
+  logAudit('auth.logout', {
+    userId: req.user.id,
+    username: req.user.username,
+  });
+  res.clearCookie('cosmixmc.sid');
+  res.json({ ok: true });
+}));
 
 app.get('/api/me', requireUser, (req, res) => res.json({ user: publicUser(req.user) }));
+
+app.get('/api/push/public-key', requireUser, (req, res) => {
+  res.json({ publicKey: getVapidPublicKey() });
+});
+
+app.post('/api/push/subscriptions', requireUser, asyncRoute(async (req, res) => {
+  const endpoint = req.body.endpoint;
+  const p256dh = req.body.keys?.p256dh;
+  const auth = req.body.keys?.auth;
+  if (typeof endpoint !== 'string' || endpoint.length > 2048 || !isValidPushEndpoint(endpoint)
+    || typeof p256dh !== 'string' || !/^[A-Za-z0-9_-]{16,256}$/.test(p256dh)
+    || typeof auth !== 'string' || !/^[A-Za-z0-9_-]{16,256}$/.test(auth)) {
+    return res.status(400).json({ error: 'The device notification subscription is invalid.' });
+  }
+  if (!getVapidPublicKey()) {
+    return res.status(503).json({ error: 'Device notifications are not configured on this server yet.' });
+  }
+  await pool.query(`
+    INSERT INTO support_push_subscriptions (user_id, endpoint, endpoint_hash, p256dh, auth)
+    VALUES (?, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), endpoint = VALUES(endpoint),
+      p256dh = VALUES(p256dh), auth = VALUES(auth), updated_at = CURRENT_TIMESTAMP
+  `, [req.user.id, endpoint, hashPushEndpoint(endpoint), p256dh, auth]);
+  res.status(201).json({ ok: true });
+}));
 
 app.get('/api/staff', requireUser, asyncRoute(async (req, res) => {
   const [staff] = await pool.query(`
@@ -759,7 +797,7 @@ app.use(express.static(path.join(__dirname, 'public'), {
   extensions: ['html'],
   maxAge: 0,
   setHeaders(res, filePath) {
-    if (['index.html', 'app.js', 'styles.css'].includes(path.basename(filePath))) {
+    if (['index.html', 'app.js', 'styles.css', 'sw.js'].includes(path.basename(filePath))) {
       res.setHeader('Cache-Control', 'no-store');
     }
   },
@@ -824,6 +862,16 @@ function registerConsoleCommands() {
 }
 
 initializeDatabase().then(() => {
+  try {
+    if (configureWebPush()) {
+      startPushDelivery(pool);
+      console.log('Device push notifications are enabled.');
+    } else {
+      console.warn('Device push notifications are disabled; configure VAPID keys to enable them.');
+    }
+  } catch (error) {
+    console.error('Device push notifications could not be configured:', error.message);
+  }
   registerConsoleCommands();
   app.listen(port, '0.0.0.0', () => console.log(`CosmixMC Support listening on port ${port}`));
 }).catch((error) => {

@@ -10,6 +10,8 @@ const state = {
   notifications: [],
   unreadNotifications: 0,
   notificationPanelOpen: false,
+  pushEnabled: false,
+  devicePushEndpoint: null,
 };
 let notificationPollTimer = null;
 let pingableUsersRefreshTimer = null;
@@ -58,6 +60,12 @@ function showToast(message, isError = false) {
 function updateTopbar() {
   topbarActions.innerHTML = state.user
     ? `<span class="top-user">Signed in as <strong>${escapeHtml(state.user.username)}</strong></span>
+       <button class="ghost-btn device-notifications-button" id="device-notifications-button" type="button"
+         aria-label="${state.pushEnabled ? 'Device alerts enabled' : 'Enable device alerts'}"
+         title="${state.pushEnabled ? 'Device alerts enabled' : 'Enable device alerts'}" ${state.pushEnabled ? 'disabled' : ''}>
+         <span class="device-label">${state.pushEnabled ? 'Device alerts on' : 'Enable device alerts'}</span>
+         <span class="device-short-label">${state.pushEnabled ? 'On' : 'Push'}</span>
+       </button>
        <div class="notification-wrap ${state.notificationPanelOpen ? 'notification-open' : ''}">
          <button class="notification-button" id="notifications-button" type="button" aria-label="Notifications, ${state.unreadNotifications} unread" aria-expanded="${state.notificationPanelOpen}">
            <span aria-hidden="true">♢</span>${state.unreadNotifications ? `<span class="notification-badge">${state.unreadNotifications > 99 ? '99+' : state.unreadNotifications}</span>` : ''}
@@ -66,6 +74,16 @@ function updateTopbar() {
        </div>
        <button class="ghost-btn" id="logout-button" type="button">Sign out</button>`
     : '';
+  document.querySelector('#device-notifications-button')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await enableDeviceNotifications();
+    } catch (error) {
+      showToast(error.message, true);
+      button.disabled = false;
+    }
+  });
   document.querySelector('#notifications-button')?.addEventListener('click', async () => {
     state.notificationPanelOpen = !state.notificationPanelOpen;
     if (state.notificationPanelOpen) await refreshNotifications();
@@ -97,7 +115,10 @@ function updateTopbar() {
   });
   document.querySelector('#logout-button')?.addEventListener('click', async () => {
     try {
-      await api('/api/auth/logout', { method: 'POST' });
+      await api('/api/auth/logout', {
+        method: 'POST',
+        body: { pushEndpoint: state.devicePushEndpoint },
+      });
       window.clearInterval(notificationPollTimer);
       notificationPollTimer = null;
       state.user = null;
@@ -105,6 +126,8 @@ function updateTopbar() {
       state.notifications = [];
       state.unreadNotifications = 0;
       state.notificationPanelOpen = false;
+      state.pushEnabled = false;
+      state.devicePushEndpoint = null;
       renderAuth();
     } catch (error) {
       showToast(error.message, true);
@@ -147,6 +170,70 @@ function startNotificationPolling() {
   window.clearInterval(notificationPollTimer);
   notificationPollTimer = window.setInterval(refreshNotifications, 20000);
   refreshNotifications();
+}
+
+function decodeVapidPublicKey(value) {
+  const base64Value = value.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64Value.padEnd(Math.ceil(base64Value.length / 4) * 4, '=');
+  const decoded = atob(padded);
+  return Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+}
+
+async function syncDevicePushSubscription() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)
+    || !('Notification' in window) || Notification.permission !== 'granted') return;
+
+  const { publicKey } = await api('/api/push/public-key');
+  if (!publicKey) return;
+  const registration = await navigator.serviceWorker.register('/sw.js');
+  const subscription = await registration.pushManager.getSubscription();
+  if (!subscription) return;
+  await api('/api/push/subscriptions', {
+    method: 'POST',
+    body: subscription.toJSON(),
+  });
+  state.pushEnabled = true;
+  state.devicePushEndpoint = subscription.endpoint;
+  updateTopbar();
+}
+
+async function enableDeviceNotifications() {
+  if (!window.isSecureContext || !('serviceWorker' in navigator)
+    || !('PushManager' in window) || !('Notification' in window)) {
+    throw new Error('Device alerts need a supported browser and a secure HTTPS connection.');
+  }
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') {
+    throw new Error('Allow notifications in your browser settings to receive device alerts.');
+  }
+  const { publicKey } = await api('/api/push/public-key');
+  if (!publicKey) {
+    throw new Error('Device alerts are not configured yet. Ask the server owner to set the VAPID keys in .env.');
+  }
+  const registration = await navigator.serviceWorker.register('/sw.js');
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription) {
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: decodeVapidPublicKey(publicKey),
+    });
+  }
+  await api('/api/push/subscriptions', {
+    method: 'POST',
+    body: subscription.toJSON(),
+  });
+  state.pushEnabled = true;
+  state.devicePushEndpoint = subscription.endpoint;
+  updateTopbar();
+  showToast('Device alerts are enabled.');
+}
+
+function openNotificationTicketFromUrl() {
+  const ticketId = new URLSearchParams(window.location.search).get('ticket');
+  if (!ticketId || !/^\d+$/.test(ticketId) || !Number.isSafeInteger(Number(ticketId)) || Number(ticketId) < 1) return;
+  state.ticketId = ticketId;
+  state.page = state.user.role.canManageTickets ? 'inbox' : 'tickets';
+  window.history.replaceState(null, '', window.location.pathname);
 }
 
 document.addEventListener('visibilitychange', () => {
@@ -361,7 +448,9 @@ function renderAuth() {
       });
       state.user = result.user;
       startNotificationPolling();
+      syncDevicePushSubscription().catch((error) => showToast(error.message, true));
       state.page = 'tickets';
+      openNotificationTicketFromUrl();
       await renderDashboard();
     } catch (error) {
       errorNode.textContent = error.message;
@@ -777,6 +866,8 @@ async function boot() {
     const { user } = await api('/api/me');
     state.user = user;
     startNotificationPolling();
+    syncDevicePushSubscription().catch((error) => showToast(error.message, true));
+    openNotificationTicketFromUrl();
     await renderDashboard();
   } catch (error) {
     state.user = null;

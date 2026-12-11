@@ -104,14 +104,51 @@ async function initializeDatabase() {
       message VARCHAR(250) NOT NULL,
       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
       read_at TIMESTAMP NULL DEFAULT NULL,
+      push_sent_at TIMESTAMP NULL DEFAULT NULL,
       INDEX idx_support_notifications_recipient_read_created
         (recipient_user_id, read_at, created_at),
+      INDEX idx_support_notifications_push_pending (push_sent_at, created_at),
       CONSTRAINT fk_support_notifications_recipient
         FOREIGN KEY (recipient_user_id) REFERENCES support_users(id) ON DELETE CASCADE,
       CONSTRAINT fk_support_notifications_actor
         FOREIGN KEY (actor_user_id) REFERENCES support_users(id) ON DELETE SET NULL,
       CONSTRAINT fk_support_notifications_ticket
         FOREIGN KEY (ticket_id) REFERENCES support_tickets(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+  const [[pushSentAtColumn]] = await pool.query(`
+    SELECT COUNT(*) AS column_count
+    FROM information_schema.columns
+    WHERE table_schema = DATABASE()
+      AND table_name = 'support_notifications'
+      AND column_name = 'push_sent_at'
+  `);
+  if (!Number(pushSentAtColumn.column_count)) {
+    await pool.query('ALTER TABLE support_notifications ADD COLUMN push_sent_at TIMESTAMP NULL DEFAULT NULL');
+  }
+  const [[pushPendingIndex]] = await pool.query(`
+    SELECT COUNT(*) AS index_count
+    FROM information_schema.statistics
+    WHERE table_schema = DATABASE()
+      AND table_name = 'support_notifications'
+      AND index_name = 'idx_support_notifications_push_pending'
+  `);
+  if (!Number(pushPendingIndex.index_count)) {
+    await pool.query('ALTER TABLE support_notifications ADD INDEX idx_support_notifications_push_pending (push_sent_at, created_at)');
+  }
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS support_push_subscriptions (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      user_id BIGINT UNSIGNED NOT NULL,
+      endpoint TEXT NOT NULL,
+      endpoint_hash CHAR(64) NOT NULL UNIQUE,
+      p256dh VARCHAR(255) NOT NULL,
+      auth VARCHAR(255) NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_support_push_subscriptions_user (user_id),
+      CONSTRAINT fk_support_push_subscriptions_user
+        FOREIGN KEY (user_id) REFERENCES support_users(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
   await pool.query(`
