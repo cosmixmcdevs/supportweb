@@ -1,0 +1,434 @@
+const app = document.querySelector('#app');
+const topbarActions = document.querySelector('#topbar-actions');
+const toast = document.querySelector('#toast');
+
+const state = {
+  user: null,
+  authMode: 'login',
+  page: 'tickets',
+  ticketId: null,
+};
+
+function escapeHtml(value = '') {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[character]);
+}
+
+function formatDate(value) {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value));
+}
+
+function statusLabel(status) {
+  return ({ open: 'Open', in_progress: 'In progress', closed: 'Closed' })[status] || status;
+}
+
+async function api(url, options = {}) {
+  const response = await fetch(url, {
+    credentials: 'same-origin',
+    ...options,
+    headers: {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers,
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+  return data;
+}
+
+function showToast(message, isError = false) {
+  toast.textContent = message;
+  toast.classList.toggle('error', isError);
+  toast.classList.add('show');
+  window.clearTimeout(showToast.timeout);
+  showToast.timeout = window.setTimeout(() => toast.classList.remove('show'), 3200);
+}
+
+function updateTopbar() {
+  topbarActions.innerHTML = state.user
+    ? `<span class="top-user">Signed in as <strong>${escapeHtml(state.user.username)}</strong></span>
+       <button class="ghost-btn" id="logout-button" type="button">Sign out</button>`
+    : '';
+  document.querySelector('#logout-button')?.addEventListener('click', async () => {
+    try {
+      await api('/api/auth/logout', { method: 'POST' });
+      state.user = null;
+      state.page = 'tickets';
+      renderAuth();
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  });
+}
+
+function renderAuth() {
+  updateTopbar();
+  app.innerHTML = `
+    <section class="auth-layout">
+      <div class="auth-intro">
+        <span class="eyebrow">A better way to get help</span>
+        <h1>Your next answer<br>is <em>just a ticket away.</em></h1>
+        <p>Need a hand in the CosmixMC universe? Reach the right people, keep track of every update, and get back to playing.</p>
+        <div class="feature-list">
+          <span><i class="feature-icon">⌁</i> One place for all your support requests</span>
+          <span><i class="feature-icon">↗</i> Follow replies from our server team</span>
+          <span><i class="feature-icon">✦</i> Sign in with your Minecraft identity</span>
+        </div>
+      </div>
+      <div class="auth-card">
+        <h2 id="auth-title">Welcome back</h2>
+        <p class="subtle" id="auth-description">Sign in to view your tickets and updates.</p>
+        <div class="auth-tabs" role="tablist">
+          <button class="auth-tab ${state.authMode === 'login' ? 'active' : ''}" type="button" data-auth-mode="login">Sign in</button>
+          <button class="auth-tab ${state.authMode === 'signup' ? 'active' : ''}" type="button" data-auth-mode="signup">Create account</button>
+        </div>
+        <form id="auth-form" class="form-stack">
+          <div class="field hidden" id="username-field">
+            <label for="username">Minecraft username</label>
+            <div class="input-wrap"><span class="input-icon">♙</span><input id="username" name="username" autocomplete="username" placeholder="Your in-game name" maxlength="16"></div>
+            <span class="field-hint">Use your exact in-game name: 3–16 letters, numbers, or underscores.</span>
+          </div>
+          <div class="field">
+            <label for="email">Email address</label>
+            <div class="input-wrap"><span class="input-icon">✉</span><input id="email" name="email" type="email" autocomplete="email" placeholder="you@example.com" maxlength="254" required></div>
+          </div>
+          <div class="field">
+            <label for="password">Password</label>
+            <div class="input-wrap"><span class="input-icon">⌑</span><input id="password" name="password" type="password" autocomplete="current-password" placeholder="At least 10 characters" minlength="10" maxlength="72" required></div>
+          </div>
+          <div class="form-error" id="auth-error"></div>
+          <button class="primary-btn full-width" type="submit" id="auth-submit">Sign in to support</button>
+        </form>
+      </div>
+    </section>`;
+
+  app.querySelectorAll('[data-auth-mode]').forEach((button) => {
+    button.addEventListener('click', () => {
+      state.authMode = button.dataset.authMode;
+      renderAuth();
+    });
+  });
+  const signup = state.authMode === 'signup';
+  app.querySelector('#username-field').classList.toggle('hidden', !signup);
+  app.querySelector('#auth-title').textContent = signup ? 'Create your account' : 'Welcome back';
+  app.querySelector('#auth-description').textContent = signup
+    ? 'Create an account to open and follow support tickets.'
+    : 'Sign in to view your tickets and updates.';
+  app.querySelector('#auth-submit').textContent = signup ? 'Create support account' : 'Sign in to support';
+  app.querySelector('#password').autocomplete = signup ? 'new-password' : 'current-password';
+  app.querySelector('#auth-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const errorNode = app.querySelector('#auth-error');
+    const button = app.querySelector('#auth-submit');
+    button.disabled = true;
+    button.textContent = signup ? 'Creating account…' : 'Signing in…';
+    errorNode.textContent = '';
+    try {
+      const result = await api(`/api/auth/${signup ? 'signup' : 'login'}`, {
+        method: 'POST',
+        body: Object.fromEntries(form.entries()),
+      });
+      state.user = result.user;
+      state.page = 'tickets';
+      await renderDashboard();
+    } catch (error) {
+      errorNode.textContent = error.message;
+      button.disabled = false;
+      button.textContent = signup ? 'Create support account' : 'Sign in to support';
+    }
+  });
+}
+
+function renderSidebar() {
+  const canManage = state.user.role.canManageTickets;
+  const isOwner = state.user.role.isOwner;
+  const nav = [
+    { page: 'tickets', label: 'My tickets', icon: '▤' },
+    ...(canManage ? [{ page: 'inbox', label: 'Staff inbox', icon: '◫' }] : []),
+    ...(isOwner ? [{ page: 'roles', label: 'Staff & roles', icon: '♧' }] : []),
+  ];
+  return `<aside class="sidebar">
+    <div class="welcome-card">
+      <span class="avatar">${escapeHtml(state.user.username.slice(0, 1).toUpperCase())}</span>
+      <span class="welcome-copy"><strong>${escapeHtml(state.user.username)}</strong><small>${escapeHtml(state.user.role.name)}</small></span>
+    </div>
+    <div class="nav-label">Workspace</div>
+    ${nav.map((item) => `<button class="nav-item ${state.page === item.page ? 'active' : ''}" type="button" data-page="${item.page}"><span class="nav-symbol">${item.icon}</span>${item.label}</button>`).join('')}
+  </aside>`;
+}
+
+async function renderDashboard() {
+  updateTopbar();
+  app.innerHTML = `<div class="app-layout">${renderSidebar()}<section class="main-panel"><div class="loading-state"><span class="spinner"></span><span>Loading your support workspace…</span></div></section></div>`;
+  app.querySelectorAll('[data-page]').forEach((button) => {
+    button.addEventListener('click', () => {
+      state.page = button.dataset.page;
+      state.ticketId = null;
+      renderDashboard();
+    });
+  });
+  if (state.ticketId) return renderTicketDetail(state.ticketId);
+  if (state.page === 'roles') return renderRoles();
+  if (state.page === 'new-ticket') return renderNewTicket();
+  return renderTickets(state.page === 'inbox');
+}
+
+function setMain(html) {
+  const panel = app.querySelector('.main-panel');
+  if (panel) panel.innerHTML = html;
+}
+
+function ticketStats(tickets) {
+  const openCount = tickets.filter((ticket) => ticket.status !== 'closed').length;
+  const closedCount = tickets.length - openCount;
+  return `<div class="stats-row">
+    <div class="stat-card"><div class="stat-label"><span class="stat-dot"></span>Total tickets</div><div class="stat-number">${tickets.length}</div></div>
+    <div class="stat-card"><div class="stat-label"><span class="stat-dot stat-green"></span>Active</div><div class="stat-number">${openCount}</div></div>
+    <div class="stat-card"><div class="stat-label"><span class="stat-dot stat-gray"></span>Resolved</div><div class="stat-number">${closedCount}</div></div>
+  </div>`;
+}
+
+function ticketRows(tickets, staffView) {
+  if (!tickets.length) {
+    return `<div class="empty-state"><div class="empty-icon">⌁</div><h3>${staffView ? 'Inbox is clear' : 'No tickets yet'}</h3>
+      <p>${staffView ? 'New support requests will show up here.' : 'Whenever you need help, start a conversation with our team.'}</p>
+      ${staffView ? '' : '<button class="primary-btn" id="empty-new-ticket" type="button">Create a ticket</button>'}</div>`;
+  }
+  return `<div class="ticket-list">${tickets.map((ticket) => `
+    <button class="ticket-row" type="button" data-ticket-id="${escapeHtml(ticket.id)}">
+      <span><span class="ticket-title">#${escapeHtml(ticket.id)} · ${escapeHtml(ticket.subject)}</span>
+      <span class="ticket-meta">${staffView ? `${escapeHtml(ticket.customer_username)} · ` : ''}${escapeHtml(ticket.category)} · ${escapeHtml(formatDate(ticket.updated_at))}</span></span>
+      <span class="ticket-status"><span class="status status-${escapeHtml(ticket.status)}">${escapeHtml(statusLabel(ticket.status))}</span></span>
+      <span class="ticket-excerpt">${escapeHtml(ticket.last_message || 'No replies yet')}</span>
+    </button>`).join('')}</div>`;
+}
+
+async function renderTickets(staffView) {
+  try {
+    const { tickets } = await api('/api/tickets');
+    const heading = staffView ? 'Staff inbox' : 'Your tickets';
+    setMain(`
+      <div class="page-heading"><div><h1>${heading}</h1><p>${staffView ? 'Review requests and keep the community moving.' : 'Keep up with every conversation in one place.'}</p></div>
+      ${staffView ? '' : '<button class="primary-btn" id="new-ticket-button" type="button">＋ New ticket</button>'}</div>
+      ${staffView ? '' : ticketStats(tickets)}
+      <section class="content-card"><div class="section-heading"><h2>${staffView ? 'All requests' : 'Recent requests'}</h2><span>${tickets.length} ${tickets.length === 1 ? 'ticket' : 'tickets'}</span></div>${ticketRows(tickets, staffView)}</section>`);
+    app.querySelector('#new-ticket-button')?.addEventListener('click', () => {
+      state.page = 'new-ticket';
+      renderDashboard();
+    });
+    app.querySelector('#empty-new-ticket')?.addEventListener('click', () => {
+      state.page = 'new-ticket';
+      renderDashboard();
+    });
+    app.querySelectorAll('[data-ticket-id]').forEach((button) => {
+      button.addEventListener('click', () => {
+        state.ticketId = button.dataset.ticketId;
+        renderDashboard();
+      });
+    });
+  } catch (error) {
+    setMain(`<div class="content-card empty-state"><h3>Tickets couldn’t load</h3><p>${escapeHtml(error.message)}</p></div>`);
+  }
+}
+
+async function renderNewTicket() {
+  setMain(`
+    <div class="page-heading"><div><h1>New ticket</h1><p>Tell us what’s going on and our team will take a look.</p></div></div>
+    <section class="content-card"><div class="section-heading"><h2>Start a conversation</h2><span>We usually reply as soon as we can</span></div>
+      <form class="new-ticket-form" id="new-ticket-form">
+        <div class="form-grid">
+          <div class="field"><label for="ticket-subject">Subject</label><input id="ticket-subject" name="subject" maxlength="120" placeholder="A short summary of the issue" required></div>
+          <div class="field"><label for="ticket-category">Category</label><select id="ticket-category" name="category"><option>General</option><option>Technical</option><option>Billing</option><option>Account</option></select></div>
+        </div>
+        <div class="field"><label for="ticket-message">How can we help?</label><textarea id="ticket-message" name="message" maxlength="5000" placeholder="Share the details that will help us understand your request…" required></textarea><span class="field-hint">Please don’t include your password or other sensitive information.</span></div>
+        <div class="form-error" id="ticket-error"></div>
+        <div class="reply-actions"><button class="ghost-btn" id="cancel-ticket" type="button">Cancel</button><button class="primary-btn" id="submit-ticket" type="submit">Submit ticket</button></div>
+      </form>
+    </section>`);
+  app.querySelector('#cancel-ticket').addEventListener('click', () => {
+    state.page = 'tickets';
+    renderDashboard();
+  });
+  app.querySelector('#new-ticket-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = app.querySelector('#submit-ticket');
+    button.disabled = true;
+    button.textContent = 'Submitting…';
+    try {
+      const result = await api('/api/tickets', {
+        method: 'POST',
+        body: Object.fromEntries(new FormData(event.currentTarget).entries()),
+      });
+      state.page = 'tickets';
+      state.ticketId = result.ticketId;
+      await renderDashboard();
+      showToast('Your support ticket is open.');
+    } catch (error) {
+      app.querySelector('#ticket-error').textContent = error.message;
+      button.disabled = false;
+      button.textContent = 'Submit ticket';
+    }
+  });
+}
+
+async function renderTicketDetail(ticketId) {
+  try {
+    const { ticket, messages } = await api(`/api/tickets/${encodeURIComponent(ticketId)}`);
+    const staffView = state.user.role.canManageTickets;
+    setMain(`
+      <section class="content-card ticket-detail">
+        <div class="detail-top">
+          <a class="back-link" id="ticket-back">← Back to ${staffView ? 'inbox' : 'my tickets'}</a>
+          <div class="detail-title-row"><div><h2>#${escapeHtml(ticket.id)} · ${escapeHtml(ticket.subject)}</h2>
+            <div class="detail-meta">${escapeHtml(ticket.customer_username)} · ${escapeHtml(ticket.category)} · ${escapeHtml(formatDate(ticket.created_at))}</div></div>
+            <span class="status status-${escapeHtml(ticket.status)}">${escapeHtml(statusLabel(ticket.status))}</span></div>
+          ${staffView ? `<div class="field ticket-status-field"><label for="ticket-status">Update status</label><select id="ticket-status">
+            ${['open', 'in_progress', 'closed'].map((status) => `<option value="${status}" ${status === ticket.status ? 'selected' : ''}>${escapeHtml(statusLabel(status))}</option>`).join('')}
+          </select></div>` : ''}
+        </div>
+        <div class="message-thread">${messages.map((message) => {
+          const isStaff = Boolean(message.is_owner) || message.role_name !== 'Member';
+          return `<article class="message-card ${isStaff ? 'staff-message' : ''}">
+            <div class="message-head"><span class="message-author">${escapeHtml(message.username)}${isStaff ? `<span class="message-role">${escapeHtml(message.role_name)}</span>` : ''}</span><time class="message-date">${escapeHtml(formatDate(message.created_at))}</time></div>
+            <div class="message-body">${escapeHtml(message.message)}</div>
+          </article>`;
+        }).join('')}</div>
+        ${ticket.status === 'closed' && staffView ? '<div class="subtle closed-note">Reopen this ticket to reply.</div>' : `
+          <form class="reply-form" id="reply-form"><div class="field"><label for="reply-message">Your reply</label><textarea id="reply-message" name="message" maxlength="5000" placeholder="Add a message to this conversation…" required></textarea></div>
+          <div class="reply-actions"><span class="form-error" id="reply-error">${ticket.status === 'closed' ? 'Replying will reopen this ticket.' : ''}</span><button class="primary-btn" id="reply-submit" type="submit">Send reply</button></div></form>`}
+      </section>`);
+    app.querySelector('#ticket-back').addEventListener('click', (event) => {
+      event.preventDefault();
+      state.ticketId = null;
+      renderDashboard();
+    });
+    app.querySelector('#ticket-status')?.addEventListener('change', async (event) => {
+      try {
+        await api(`/api/tickets/${encodeURIComponent(ticketId)}/status`, {
+          method: 'PATCH',
+          body: { status: event.currentTarget.value },
+        });
+        showToast('Ticket status updated.');
+        await renderTicketDetail(ticketId);
+      } catch (error) {
+        showToast(error.message, true);
+        await renderTicketDetail(ticketId);
+      }
+    });
+    app.querySelector('#reply-form')?.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const button = app.querySelector('#reply-submit');
+      button.disabled = true;
+      button.textContent = 'Sending…';
+      try {
+        await api(`/api/tickets/${encodeURIComponent(ticketId)}/messages`, {
+          method: 'POST',
+          body: Object.fromEntries(new FormData(event.currentTarget).entries()),
+        });
+        await renderTicketDetail(ticketId);
+        showToast('Reply sent.');
+      } catch (error) {
+        app.querySelector('#reply-error').textContent = error.message;
+        button.disabled = false;
+        button.textContent = 'Send reply';
+      }
+    });
+  } catch (error) {
+    setMain(`<div class="content-card empty-state"><h3>Ticket couldn’t load</h3><p>${escapeHtml(error.message)}</p><button class="ghost-btn" id="ticket-error-back">Back to tickets</button></div>`);
+    app.querySelector('#ticket-error-back')?.addEventListener('click', () => {
+      state.ticketId = null;
+      renderDashboard();
+    });
+  }
+}
+
+async function renderRoles() {
+  try {
+    const [{ roles }, { users }] = await Promise.all([
+      api('/api/admin/roles'),
+      api('/api/admin/users'),
+    ]);
+    setMain(`
+      <div class="page-heading"><div><h1>Staff & roles</h1><p>Create staff roles, then assign them to player accounts.</p></div></div>
+      <section class="content-card role-section">
+        <div class="section-heading"><h2>Support roles</h2><span>${roles.length} roles</span></div>
+        <form class="role-form" id="role-form">
+          <div class="field"><label for="role-name">New role name</label><input id="role-name" name="name" maxlength="32" placeholder="e.g. Moderator" required></div>
+          <label class="check-field"><input type="checkbox" name="canManageTickets"> Manage tickets</label>
+          <button class="primary-btn" id="role-submit" type="submit">Create role</button>
+        </form>
+        <div class="role-grid">${roles.map((role) => `<article class="role-card"><strong>${escapeHtml(role.name)} ${role.is_owner ? '<span class="message-role">Owner</span>' : ''}</strong>
+          <small>${role.is_owner ? 'Full access to tickets and staff roles.' : role.is_default ? 'Standard player account.' : [
+            role.can_manage_tickets ? 'Can manage tickets' : '',
+          ].filter(Boolean).join(' · ') || 'No staff permissions'}</small>
+          <div class="role-count">${escapeHtml(role.member_count)} ${Number(role.member_count) === 1 ? 'member' : 'members'}</div></article>`).join('')}</div>
+      </section>
+      <section class="content-card"><div class="section-heading"><h2>Player accounts</h2><span>Assigning a role takes effect immediately</span></div>
+        <div class="user-table-wrap"><table class="user-table"><thead><tr><th>Minecraft username</th><th>Email</th><th>Role</th></tr></thead><tbody>
+        ${users.map((user) => `<tr><td>${escapeHtml(user.username)}</td><td>${escapeHtml(user.email)}</td><td>
+          ${user.is_owner ? '<span class="message-role">Owner</span>' : `<select data-user-role="${escapeHtml(user.id)}" aria-label="Role for ${escapeHtml(user.username)}">
+            ${roles.filter((role) => !role.is_owner).map((role) => `<option value="${escapeHtml(role.id)}" ${Number(role.id) === Number(user.role_id) ? 'selected' : ''}>${escapeHtml(role.name)}</option>`).join('')}
+          </select>`}</td></tr>`).join('')}
+        </tbody></table></div>
+      </section>`);
+
+    app.querySelector('#role-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const form = new FormData(event.currentTarget);
+      const button = app.querySelector('#role-submit');
+      button.disabled = true;
+      try {
+        await api('/api/admin/roles', {
+          method: 'POST',
+          body: {
+            name: form.get('name'),
+            canManageTickets: form.has('canManageTickets'),
+          },
+        });
+        showToast('Staff role created.');
+        await renderRoles();
+      } catch (error) {
+        showToast(error.message, true);
+        button.disabled = false;
+      }
+    });
+    app.querySelectorAll('[data-user-role]').forEach((select) => {
+      select.addEventListener('change', async () => {
+        try {
+          await api(`/api/admin/users/${encodeURIComponent(select.dataset.userRole)}/role`, {
+            method: 'PATCH',
+            body: { roleId: select.value },
+          });
+          showToast('Account role updated.');
+          await renderRoles();
+        } catch (error) {
+          showToast(error.message, true);
+          await renderRoles();
+        }
+      });
+    });
+  } catch (error) {
+    setMain(`<div class="content-card empty-state"><h3>Staff settings couldn’t load</h3><p>${escapeHtml(error.message)}</p></div>`);
+  }
+}
+
+async function boot() {
+  try {
+    const { user } = await api('/api/me');
+    state.user = user;
+    await renderDashboard();
+  } catch (error) {
+    state.user = null;
+    if (error.message !== 'Please log in to continue.') showToast(error.message, true);
+    renderAuth();
+  }
+}
+
+boot();
