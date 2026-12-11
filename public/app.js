@@ -7,7 +7,11 @@ const state = {
   authMode: 'login',
   page: 'tickets',
   ticketId: null,
+  notifications: [],
+  unreadNotifications: 0,
+  notificationPanelOpen: false,
 };
+let notificationPollTimer = null;
 
 function escapeHtml(value = '') {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -53,18 +57,94 @@ function showToast(message, isError = false) {
 function updateTopbar() {
   topbarActions.innerHTML = state.user
     ? `<span class="top-user">Signed in as <strong>${escapeHtml(state.user.username)}</strong></span>
+       <div class="notification-wrap ${state.notificationPanelOpen ? 'notification-open' : ''}">
+         <button class="notification-button" id="notifications-button" type="button" aria-label="Notifications, ${state.unreadNotifications} unread" aria-expanded="${state.notificationPanelOpen}">
+           <span aria-hidden="true">♢</span>${state.unreadNotifications ? `<span class="notification-badge">${state.unreadNotifications > 99 ? '99+' : state.unreadNotifications}</span>` : ''}
+         </button>
+         ${state.notificationPanelOpen ? renderNotificationPanel() : ''}
+       </div>
        <button class="ghost-btn" id="logout-button" type="button">Sign out</button>`
     : '';
+  document.querySelector('#notifications-button')?.addEventListener('click', async () => {
+    state.notificationPanelOpen = !state.notificationPanelOpen;
+    if (state.notificationPanelOpen) await refreshNotifications();
+    else updateTopbar();
+  });
+  topbarActions.querySelectorAll('[data-notification-id]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      try {
+        await api(`/api/notifications/${encodeURIComponent(button.dataset.notificationId)}/read`, {
+          method: 'PATCH',
+        });
+        state.ticketId = button.dataset.ticketId;
+        state.page = state.user.role.canManageTickets ? 'inbox' : 'tickets';
+        state.notificationPanelOpen = false;
+        await renderDashboard();
+      } catch (error) {
+        showToast(error.message, true);
+      }
+    });
+  });
+  document.querySelector('#mark-notifications-read')?.addEventListener('click', async () => {
+    try {
+      await api('/api/notifications/read-all', { method: 'PATCH' });
+      await refreshNotifications();
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  });
   document.querySelector('#logout-button')?.addEventListener('click', async () => {
     try {
       await api('/api/auth/logout', { method: 'POST' });
+      window.clearInterval(notificationPollTimer);
+      notificationPollTimer = null;
       state.user = null;
       state.page = 'tickets';
+      state.notifications = [];
+      state.unreadNotifications = 0;
+      state.notificationPanelOpen = false;
       renderAuth();
     } catch (error) {
       showToast(error.message, true);
     }
   });
+}
+
+function renderNotificationPanel() {
+  return `<section class="notification-panel" aria-label="Notifications">
+    <div class="notification-panel-heading"><strong>Notifications</strong>
+      ${state.unreadNotifications ? '<button id="mark-notifications-read" type="button">Mark all read</button>' : ''}
+    </div>
+    ${state.notifications.length
+      ? `<div class="notification-list">${state.notifications.map((notification) => `
+        <button class="notification-item ${notification.read_at ? '' : 'notification-unread'}" type="button"
+          data-notification-id="${escapeHtml(notification.id)}" data-ticket-id="${escapeHtml(notification.ticket_id)}">
+          <span class="notification-item-dot"></span>
+          <span class="notification-item-copy">
+            <strong>${escapeHtml(notification.message)}</strong>
+            <small>#${escapeHtml(notification.ticket_id)} · ${escapeHtml(notification.ticket_subject)} · ${escapeHtml(formatDate(notification.created_at))}</small>
+          </span>
+        </button>`).join('')}</div>`
+      : '<div class="notification-empty">You’re all caught up.</div>'}
+  </section>`;
+}
+
+async function refreshNotifications() {
+  if (!state.user) return;
+  try {
+    const result = await api('/api/notifications');
+    state.notifications = result.notifications;
+    state.unreadNotifications = result.unreadCount;
+    updateTopbar();
+  } catch (error) {
+    if (error.message !== 'Please log in to continue.') showToast(error.message, true);
+  }
+}
+
+function startNotificationPolling() {
+  window.clearInterval(notificationPollTimer);
+  notificationPollTimer = window.setInterval(refreshNotifications, 20000);
+  refreshNotifications();
 }
 
 function renderAuth() {
@@ -136,6 +216,7 @@ function renderAuth() {
         body: Object.fromEntries(form.entries()),
       });
       state.user = result.user;
+      startNotificationPolling();
       state.page = 'tickets';
       await renderDashboard();
     } catch (error) {
@@ -239,6 +320,16 @@ async function renderTickets(staffView) {
 }
 
 async function renderNewTicket() {
+  let staff;
+  try {
+    ({ staff } = await api('/api/staff'));
+  } catch (error) {
+    setMain(`<div class="content-card empty-state"><h3>Ticket form couldn’t load</h3><p>${escapeHtml(error.message)}</p></div>`);
+    return;
+  }
+  const staffOptions = staff.map((member) => `
+    <option value="${escapeHtml(member.id)}">${escapeHtml(member.username)} · ${escapeHtml(member.role_name)}</option>
+  `).join('');
   setMain(`
     <div class="page-heading"><div><h1>New ticket</h1><p>Tell us what’s going on and our team will take a look.</p></div></div>
     <section class="content-card"><div class="section-heading"><h2>Start a conversation</h2><span>We usually reply as soon as we can</span></div>
@@ -246,6 +337,10 @@ async function renderNewTicket() {
         <div class="form-grid">
           <div class="field"><label for="ticket-subject">Subject</label><input id="ticket-subject" name="subject" maxlength="120" placeholder="A short summary of the issue" required></div>
           <div class="field"><label for="ticket-category">Category</label><select id="ticket-category" name="category"><option>General</option><option>Technical</option><option>Billing</option><option>Account</option></select></div>
+        </div>
+        <div class="field"><label for="ticket-staff-ping">Ping a staff member <span class="field-optional">(optional)</span></label>
+          <select id="ticket-staff-ping" name="assignedStaffId"><option value="">No specific staff member</option>${staffOptions}</select>
+          <span class="field-hint">They’ll get an in-app notification and this ticket will be assigned to them.</span>
         </div>
         <div class="field"><label for="ticket-message">How can we help?</label><textarea id="ticket-message" name="message" maxlength="5000" placeholder="Share the details that will help us understand your request…" required></textarea><span class="field-hint">Please don’t include your password or other sensitive information.</span></div>
         <div class="form-error" id="ticket-error"></div>
@@ -262,9 +357,13 @@ async function renderNewTicket() {
     button.disabled = true;
     button.textContent = 'Submitting…';
     try {
+      const formData = new FormData(event.currentTarget);
       const result = await api('/api/tickets', {
         method: 'POST',
-        body: Object.fromEntries(new FormData(event.currentTarget).entries()),
+        body: {
+          ...Object.fromEntries(formData.entries()),
+          assignedStaffId: formData.get('assignedStaffId') || null,
+        },
       });
       state.page = 'tickets';
       state.ticketId = result.ticketId;
@@ -280,8 +379,14 @@ async function renderNewTicket() {
 
 async function renderTicketDetail(ticketId) {
   try {
-    const { ticket, messages } = await api(`/api/tickets/${encodeURIComponent(ticketId)}`);
+    const [{ ticket, messages }, { staff }] = await Promise.all([
+      api(`/api/tickets/${encodeURIComponent(ticketId)}`),
+      api('/api/staff'),
+    ]);
     const staffView = state.user.role.canManageTickets;
+    const staffOptions = staff.map((member) => `
+      <option value="${escapeHtml(member.id)}">${escapeHtml(member.username)} · ${escapeHtml(member.role_name)}</option>
+    `).join('');
     setMain(`
       <section class="content-card ticket-detail">
         <div class="detail-top">
@@ -302,6 +407,7 @@ async function renderTicketDetail(ticketId) {
         }).join('')}</div>
         ${ticket.status === 'closed' && staffView ? '<div class="subtle closed-note">Reopen this ticket to reply.</div>' : `
           <form class="reply-form" id="reply-form"><div class="field"><label for="reply-message">Your reply</label><textarea id="reply-message" name="message" maxlength="5000" placeholder="Add a message to this conversation…" required></textarea></div>
+          <div class="field reply-ping-field"><label for="reply-staff-ping">Ping a staff member <span class="field-optional">(optional)</span></label><select id="reply-staff-ping" name="pingStaffId"><option value="">No additional staff ping</option>${staffOptions}</select></div>
           <div class="reply-actions"><span class="form-error" id="reply-error">${ticket.status === 'closed' ? 'Replying will reopen this ticket.' : ''}</span><button class="primary-btn" id="reply-submit" type="submit">Send reply</button></div></form>`}
       </section>`);
     app.querySelector('#ticket-back').addEventListener('click', (event) => {
@@ -328,9 +434,13 @@ async function renderTicketDetail(ticketId) {
       button.disabled = true;
       button.textContent = 'Sending…';
       try {
+        const formData = new FormData(event.currentTarget);
         await api(`/api/tickets/${encodeURIComponent(ticketId)}/messages`, {
           method: 'POST',
-          body: Object.fromEntries(new FormData(event.currentTarget).entries()),
+          body: {
+            ...Object.fromEntries(formData.entries()),
+            pingStaffId: formData.get('pingStaffId') || null,
+          },
         });
         await renderTicketDetail(ticketId);
         showToast('Reply sent.');
@@ -349,7 +459,7 @@ async function renderTicketDetail(ticketId) {
   }
 }
 
-async function renderRoles() {
+async function renderRoles(editingRoleId = null) {
   try {
     const [{ roles }, { users }] = await Promise.all([
       api('/api/admin/roles'),
@@ -364,11 +474,20 @@ async function renderRoles() {
           <label class="check-field"><input type="checkbox" name="canManageTickets"> Manage tickets</label>
           <button class="primary-btn" id="role-submit" type="submit">Create role</button>
         </form>
-        <div class="role-grid">${roles.map((role) => `<article class="role-card"><strong>${escapeHtml(role.name)} ${role.is_owner ? '<span class="message-role">Owner</span>' : ''}</strong>
-          <small>${role.is_owner ? 'Full access to tickets and staff roles.' : role.is_default ? 'Standard player account.' : [
-            role.can_manage_tickets ? 'Can manage tickets' : '',
-          ].filter(Boolean).join(' · ') || 'No staff permissions'}</small>
-          <div class="role-count">${escapeHtml(role.member_count)} ${Number(role.member_count) === 1 ? 'member' : 'members'}</div></article>`).join('')}</div>
+        <div class="role-grid">${roles.map((role) => `<article class="role-card">
+          <div class="role-card-heading"><strong>${escapeHtml(role.name)} ${role.is_owner ? '<span class="message-role">Owner</span>' : ''}</strong>
+            ${role.is_owner || role.is_default ? '' : `<button class="ghost-btn role-edit-button" type="button" data-edit-role="${escapeHtml(role.id)}">Edit</button>`}
+          </div>
+          <small>${role.is_owner ? 'Full access to tickets and staff roles.' : role.is_default ? 'Standard player account.' : role.can_manage_tickets ? 'Can manage tickets' : 'No staff permissions'}</small>
+          <div class="role-count">${escapeHtml(role.member_count)} ${Number(role.member_count) === 1 ? 'member' : 'members'}</div>
+          ${Number(editingRoleId) === Number(role.id) ? `<form class="role-edit-form" data-role-edit-form="${escapeHtml(role.id)}">
+            <div class="field"><label for="edit-role-name-${escapeHtml(role.id)}">Role name</label>
+              <input id="edit-role-name-${escapeHtml(role.id)}" name="name" maxlength="32" value="${escapeHtml(role.name)}" required></div>
+            <label class="check-field"><input type="checkbox" name="canManageTickets" ${role.can_manage_tickets ? 'checked' : ''}> Manage tickets</label>
+            <div class="role-edit-actions"><button class="ghost-btn" type="button" data-cancel-role-edit>Cancel</button><button class="primary-btn" type="submit">Save changes</button></div>
+            <div class="form-error" data-role-edit-error></div>
+          </form>` : ''}
+        </article>`).join('')}</div>
       </section>
       <section class="content-card"><div class="section-heading"><h2>Player accounts</h2><span>Assigning a role takes effect immediately</span></div>
         <div class="user-table-wrap"><table class="user-table"><thead><tr><th>Minecraft username</th><th>Email</th><th>Role</th></tr></thead><tbody>
@@ -391,6 +510,36 @@ async function renderRoles() {
             name: form.get('name'),
             canManageTickets: form.has('canManageTickets'),
           },
+        });
+        app.querySelectorAll('[data-edit-role]').forEach((button) => {
+          button.addEventListener('click', () => renderRoles(button.dataset.editRole));
+        });
+        app.querySelectorAll('[data-cancel-role-edit]').forEach((button) => {
+          button.addEventListener('click', () => renderRoles());
+        });
+        app.querySelectorAll('[data-role-edit-form]').forEach((form) => {
+          form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const formData = new FormData(event.currentTarget);
+            const submitButton = form.querySelector('button[type="submit"]');
+            const errorNode = form.querySelector('[data-role-edit-error]');
+            submitButton.disabled = true;
+            errorNode.textContent = '';
+            try {
+              await api(`/api/admin/roles/${encodeURIComponent(form.dataset.roleEditForm)}`, {
+                method: 'PATCH',
+                body: {
+                  name: formData.get('name'),
+                  canManageTickets: formData.has('canManageTickets'),
+                },
+              });
+              showToast('Staff role updated.');
+              await renderRoles();
+            } catch (error) {
+              errorNode.textContent = error.message;
+              submitButton.disabled = false;
+            }
+          });
         });
         showToast('Staff role created.');
         await renderRoles();
@@ -423,6 +572,7 @@ async function boot() {
   try {
     const { user } = await api('/api/me');
     state.user = user;
+    startNotificationPolling();
     await renderDashboard();
   } catch (error) {
     state.user = null;

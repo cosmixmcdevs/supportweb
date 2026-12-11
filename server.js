@@ -9,6 +9,9 @@ const helmet = require('helmet');
 const { pool, initializeDatabase } = require('./database');
 const MySQLSessionStore = require('./session-store');
 const { createOwnerAccount } = require('./owner-account');
+const { logAudit } = require('./audit-log');
+const { createNotification } = require('./notifications');
+const { findPingableStaff, pingStaff } = require('./pings');
 const sessionStore = new MySQLSessionStore(pool);
 
 const app = express();
@@ -121,6 +124,12 @@ app.post('/api/auth/signup', signupLimiter, asyncRoute(async (req, res) => {
       'INSERT INTO support_users (email, username, password_hash, role_id) VALUES (?, ?, ?, ?)',
       [email, username, passwordHash, memberRole.id],
     );
+    logAudit('account.created', {
+      userId: result.insertId,
+      username,
+      role: 'Member',
+      source: 'signup',
+    });
     await new Promise((resolve, reject) => {
       req.session.regenerate((error) => error ? reject(error) : resolve());
     });
@@ -149,18 +158,81 @@ app.post('/api/auth/login', loginLimiter, asyncRoute(async (req, res) => {
     req.session.regenerate((error) => error ? reject(error) : resolve());
   });
   req.session.userId = user.id;
-  res.json({ user: publicUser(await findUserById(user.id)) });
+  const loggedInUser = await findUserById(user.id);
+  logAudit('auth.login', {
+    userId: loggedInUser.id,
+    username: loggedInUser.username,
+  });
+  res.json({ user: publicUser(loggedInUser) });
 }));
 
 app.post('/api/auth/logout', requireUser, (req, res, next) => {
   req.session.destroy((error) => {
     if (error) return next(error);
+    logAudit('auth.logout', {
+      userId: req.user.id,
+      username: req.user.username,
+    });
     res.clearCookie('cosmixmc.sid');
     res.json({ ok: true });
   });
 });
 
 app.get('/api/me', requireUser, (req, res) => res.json({ user: publicUser(req.user) }));
+
+app.get('/api/staff', requireUser, asyncRoute(async (req, res) => {
+  const [staff] = await pool.query(`
+    SELECT u.id, u.username, r.name AS role_name
+    FROM support_users u
+    JOIN support_roles r ON r.id = u.role_id
+    WHERE r.can_manage_tickets = 1 AND u.id != ?
+    ORDER BY u.username
+  `, [req.user.id]);
+  res.json({ staff });
+}));
+
+app.get('/api/notifications', requireUser, asyncRoute(async (req, res) => {
+  const [notifications] = await pool.query(`
+    SELECT n.id, n.ticket_id, n.type, n.message, n.created_at, n.read_at,
+      actor.username AS actor_username,
+      t.subject AS ticket_subject
+    FROM support_notifications n
+    LEFT JOIN support_users actor ON actor.id = n.actor_user_id
+    JOIN support_tickets t ON t.id = n.ticket_id
+    WHERE n.recipient_user_id = ?
+    ORDER BY n.created_at DESC, n.id DESC
+    LIMIT 30
+  `, [req.user.id]);
+  const [[unread]] = await pool.query(
+    'SELECT COUNT(*) AS unread_count FROM support_notifications WHERE recipient_user_id = ? AND read_at IS NULL',
+    [req.user.id],
+  );
+  res.json({ notifications, unreadCount: Number(unread.unread_count) });
+}));
+
+app.patch('/api/notifications/read-all', requireUser, asyncRoute(async (req, res) => {
+  await pool.query(
+    'UPDATE support_notifications SET read_at = CURRENT_TIMESTAMP WHERE recipient_user_id = ? AND read_at IS NULL',
+    [req.user.id],
+  );
+  res.json({ ok: true });
+}));
+
+app.patch('/api/notifications/:id/read', requireUser, asyncRoute(async (req, res) => {
+  const [result] = await pool.query(`
+    UPDATE support_notifications
+    SET read_at = CURRENT_TIMESTAMP
+    WHERE id = ? AND recipient_user_id = ? AND read_at IS NULL
+  `, [req.params.id, req.user.id]);
+  if (!result.affectedRows) {
+    const [[notification]] = await pool.query(
+      'SELECT id FROM support_notifications WHERE id = ? AND recipient_user_id = ?',
+      [req.params.id, req.user.id],
+    );
+    if (!notification) return res.status(404).json({ error: 'Notification not found.' });
+  }
+  res.json({ ok: true });
+}));
 
 app.get('/api/tickets', requireUser, asyncRoute(async (req, res) => {
   const canManage = Boolean(req.user.can_manage_tickets);
@@ -181,6 +253,7 @@ app.post('/api/tickets', requireUser, asyncRoute(async (req, res) => {
   const subject = String(req.body.subject || '').trim();
   const category = String(req.body.category || '');
   const message = String(req.body.message || '').trim();
+  const assignedStaffId = req.body.assignedStaffId ? Number(req.body.assignedStaffId) : null;
   if (subject.length < 4 || subject.length > 120) {
     return res.status(400).json({ error: 'The subject must be between 4 and 120 characters.' });
   }
@@ -188,18 +261,41 @@ app.post('/api/tickets', requireUser, asyncRoute(async (req, res) => {
   if (message.length < 10 || message.length > 5000) {
     return res.status(400).json({ error: 'The message must be between 10 and 5,000 characters.' });
   }
+  if (assignedStaffId !== null) {
+    if (!Number.isSafeInteger(assignedStaffId) || assignedStaffId < 1
+      || assignedStaffId === Number(req.user.id)) {
+      return res.status(400).json({ error: 'Choose a valid staff member to ping.' });
+    }
+    const staff = await findPingableStaff(pool, assignedStaffId);
+    if (!staff) return res.status(400).json({ error: 'That user is not an active staff member.' });
+  }
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
     const [ticketResult] = await connection.query(
-      'INSERT INTO support_tickets (user_id, subject, category) VALUES (?, ?, ?)',
-      [req.user.id, subject, category],
+      'INSERT INTO support_tickets (user_id, assigned_staff_id, subject, category) VALUES (?, ?, ?, ?)',
+      [req.user.id, assignedStaffId, subject, category],
     );
     await connection.query(
       'INSERT INTO support_messages (ticket_id, user_id, message) VALUES (?, ?, ?)',
       [ticketResult.insertId, req.user.id, message],
     );
+    if (assignedStaffId) {
+      await pingStaff(connection, {
+        staffUserId: assignedStaffId,
+        actorUserId: req.user.id,
+        actorUsername: req.user.username,
+        ticketId: ticketResult.insertId,
+        context: 'new_ticket',
+      });
+    }
     await connection.commit();
+    logAudit('ticket.created', {
+      ticketId: ticketResult.insertId,
+      userId: req.user.id,
+      username: req.user.username,
+      category,
+    });
     res.status(201).json({ ticketId: ticketResult.insertId });
   } catch (error) {
     await connection.rollback();
@@ -235,6 +331,7 @@ app.get('/api/tickets/:id', requireUser, asyncRoute(async (req, res) => {
 
 app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) => {
   const message = String(req.body.message || '').trim();
+  const pingStaffId = req.body.pingStaffId ? Number(req.body.pingStaffId) : null;
   if (message.length < 1 || message.length > 5000) {
     return res.status(400).json({ error: 'Your reply must be between 1 and 5,000 characters.' });
   }
@@ -248,14 +345,87 @@ app.post('/api/tickets/:id/messages', requireUser, asyncRoute(async (req, res) =
   if (ticket.status === 'closed' && !isCustomer) {
     return res.status(400).json({ error: 'Reopen this ticket before replying.' });
   }
-  await pool.query(
-    'INSERT INTO support_messages (ticket_id, user_id, message) VALUES (?, ?, ?)',
-    [req.params.id, req.user.id, message],
+  if (pingStaffId !== null) {
+    if (!Number.isSafeInteger(pingStaffId) || pingStaffId < 1 || pingStaffId === Number(req.user.id)) {
+      return res.status(400).json({ error: 'Choose another valid staff member to ping.' });
+    }
+    const staff = await findPingableStaff(pool, pingStaffId);
+    if (!staff) return res.status(400).json({ error: 'That user is not an active staff member.' });
+  }
+  const [[ticketDetails]] = await pool.query(
+    'SELECT assigned_staff_id FROM support_tickets WHERE id = ?',
+    [req.params.id],
   );
-  await pool.query(
-    "UPDATE support_tickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-    [isCustomer && ticket.status === 'closed' ? 'open' : ticket.status, req.params.id],
-  );
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.query(
+      'INSERT INTO support_messages (ticket_id, user_id, message) VALUES (?, ?, ?)',
+      [req.params.id, req.user.id, message],
+    );
+    await connection.query(
+      'UPDATE support_tickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      [isCustomer && ticket.status === 'closed' ? 'open' : ticket.status, req.params.id],
+    );
+    const recipients = new Map();
+    if (isCustomer && ticketDetails.assigned_staff_id) {
+      recipients.set(Number(ticketDetails.assigned_staff_id), {
+        type: 'ticket_reply',
+        message: 'A customer replied to a ticket assigned to you.',
+      });
+    } else if (!isCustomer) {
+      recipients.set(Number(ticket.user_id), {
+        type: 'ticket_reply',
+        message: `${req.user.username} replied to your ticket.`,
+      });
+    }
+    if (pingStaffId) {
+      recipients.set(pingStaffId, {
+        type: 'staff_ping',
+        staffPing: true,
+      });
+    }
+    for (const [recipientUserId, notification] of recipients) {
+      if (notification.staffPing) {
+        await pingStaff(connection, {
+          staffUserId: recipientUserId,
+          actorUserId: req.user.id,
+          actorUsername: req.user.username,
+          ticketId: Number(req.params.id),
+          context: 'ticket_reply',
+        });
+      } else {
+        await createNotification(connection, {
+          recipientUserId,
+          actorUserId: req.user.id,
+          ticketId: Number(req.params.id),
+          ...notification,
+        });
+      }
+    }
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+  logAudit('ticket.reply_added', {
+    ticketId: Number(req.params.id),
+    userId: req.user.id,
+    username: req.user.username,
+    authorRole: req.user.role_name,
+  });
+  if (isCustomer && ticket.status === 'closed') {
+    logAudit('ticket.reopened', {
+      ticketId: Number(req.params.id),
+      userId: req.user.id,
+      username: req.user.username,
+      fromStatus: 'closed',
+      toStatus: 'open',
+      reason: 'customer_reply',
+    });
+  }
   res.status(201).json({ ok: true });
 }));
 
@@ -264,9 +434,41 @@ app.patch('/api/tickets/:id/status', requireUser, requireTicketManager, asyncRou
   if (!['open', 'in_progress', 'closed'].includes(status)) {
     return res.status(400).json({ error: 'Choose a valid ticket status.' });
   }
-  const [[ticket]] = await pool.query('SELECT id FROM support_tickets WHERE id = ?', [req.params.id]);
+  const [[ticket]] = await pool.query(
+    'SELECT id, user_id, status FROM support_tickets WHERE id = ?',
+    [req.params.id],
+  );
   if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
-  await pool.query('UPDATE support_tickets SET status = ? WHERE id = ?', [status, req.params.id]);
+  if (ticket.status === status) return res.json({ ok: true });
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.query('UPDATE support_tickets SET status = ? WHERE id = ?', [status, req.params.id]);
+    await createNotification(connection, {
+      recipientUserId: Number(ticket.user_id),
+      actorUserId: req.user.id,
+      ticketId: Number(req.params.id),
+      type: status === 'closed' ? 'ticket_closed' : ticket.status === 'closed' ? 'ticket_reopened' : 'ticket_status',
+      message: status === 'closed'
+        ? 'Staff closed your ticket.'
+        : status === 'open' && ticket.status === 'closed'
+          ? 'Staff reopened your ticket.'
+          : `Staff changed your ticket status to ${status.replace('_', ' ')}.`,
+    });
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+  logAudit(status === 'closed' ? 'ticket.closed' : ticket.status === 'closed' ? 'ticket.reopened' : 'ticket.status_changed', {
+    ticketId: Number(req.params.id),
+    userId: req.user.id,
+    username: req.user.username,
+    fromStatus: ticket.status,
+    toStatus: status,
+  });
   res.json({ ok: true });
 }));
 
@@ -292,11 +494,65 @@ app.post('/api/admin/roles', requireUser, requireOwner, asyncRoute(async (req, r
       'INSERT INTO support_roles (name, can_manage_tickets) VALUES (?, ?)',
       [name, req.body.canManageTickets === true ? 1 : 0],
     );
+    logAudit('staff_role.created', {
+      roleId: result.insertId,
+      roleName: name,
+      canManageTickets: req.body.canManageTickets === true,
+      actorUserId: req.user.id,
+      actorUsername: req.user.username,
+    });
     res.status(201).json({ roleId: result.insertId });
   } catch (error) {
     if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'A role with that name already exists.' });
     throw error;
   }
+}));
+
+app.patch('/api/admin/roles/:id', requireUser, requireOwner, asyncRoute(async (req, res) => {
+  const roleId = Number(req.params.id);
+  const name = String(req.body.name || '').trim();
+  const canManageTickets = req.body.canManageTickets;
+  if (!Number.isSafeInteger(roleId) || roleId < 1) {
+    return res.status(400).json({ error: 'Choose a valid role.' });
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9 _-]{1,31}$/.test(name)) {
+    return res.status(400).json({ error: 'Role names must be 2–32 characters and use letters, numbers, spaces, _ or -.' });
+  }
+  if (typeof canManageTickets !== 'boolean') {
+    return res.status(400).json({ error: 'Choose whether this role can manage tickets.' });
+  }
+
+  const [[role]] = await pool.query(
+    'SELECT id, name, can_manage_tickets, is_owner, is_default FROM support_roles WHERE id = ?',
+    [roleId],
+  );
+  if (!role) return res.status(404).json({ error: 'Role not found.' });
+  if (role.is_owner || role.is_default) {
+    return res.status(403).json({ error: 'The built-in Owner and Member roles cannot be edited.' });
+  }
+
+  try {
+    await pool.query(
+      'UPDATE support_roles SET name = ?, can_manage_tickets = ? WHERE id = ?',
+      [name, canManageTickets ? 1 : 0, roleId],
+    );
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ error: 'A role with that name already exists.' });
+    }
+    throw error;
+  }
+
+  logAudit('staff_role.updated', {
+    roleId,
+    previousName: role.name,
+    roleName: name,
+    previousCanManageTickets: Boolean(role.can_manage_tickets),
+    canManageTickets,
+    actorUserId: req.user.id,
+    actorUsername: req.user.username,
+  });
+  res.json({ ok: true });
 }));
 
 app.get('/api/admin/users', requireUser, requireOwner, asyncRoute(async (req, res) => {
@@ -315,16 +571,24 @@ app.patch('/api/admin/users/:id/role', requireUser, requireOwner, asyncRoute(asy
   if (!Number.isSafeInteger(roleId) || roleId < 1) {
     return res.status(400).json({ error: 'Choose a valid staff role.' });
   }
-  const [[role]] = await pool.query('SELECT id, is_owner FROM support_roles WHERE id = ?', [roleId]);
+  const [[role]] = await pool.query('SELECT id, name, is_owner FROM support_roles WHERE id = ?', [roleId]);
   if (!role || role.is_owner) {
     return res.status(400).json({ error: 'Only the terminal command can grant the Owner role.' });
   }
   if (Number(req.params.id) === Number(req.user.id)) {
     return res.status(400).json({ error: 'You cannot change your own owner role here.' });
   }
-  const [[user]] = await pool.query('SELECT id FROM support_users WHERE id = ?', [req.params.id]);
+  const [[user]] = await pool.query('SELECT id, username FROM support_users WHERE id = ?', [req.params.id]);
   if (!user) return res.status(404).json({ error: 'User not found.' });
   await pool.query('UPDATE support_users SET role_id = ? WHERE id = ?', [role.id, req.params.id]);
+  logAudit('staff_role.assigned', {
+    targetUserId: user.id,
+    targetUsername: user.username,
+    roleId: role.id,
+    roleName: role.name,
+    actorUserId: req.user.id,
+    actorUsername: req.user.username,
+  });
   res.json({ ok: true });
 }));
 

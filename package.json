@@ -2,6 +2,7 @@
   "name": "cosmixmc-support",
   "version": "1.0.0",
   "private": true,
+  "type": "commonjs",
   "description": "CosmixMC Support ticket website",
   "scripts": {
     "start": "node server.js",

@@ -48,6 +48,7 @@ async function initializeDatabase() {
     CREATE TABLE IF NOT EXISTS support_tickets (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
       user_id BIGINT UNSIGNED NOT NULL,
+      assigned_staff_id BIGINT UNSIGNED NULL,
       subject VARCHAR(120) NOT NULL,
       category VARCHAR(20) NOT NULL,
       status ENUM('open', 'in_progress', 'closed') NOT NULL DEFAULT 'open',
@@ -55,9 +56,24 @@ async function initializeDatabase() {
       updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
       INDEX idx_support_tickets_user_updated (user_id, updated_at),
       INDEX idx_support_tickets_status_updated (status, updated_at),
+      INDEX idx_support_tickets_assigned_staff (assigned_staff_id, updated_at),
       CONSTRAINT fk_support_tickets_user FOREIGN KEY (user_id) REFERENCES support_users(id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+  const [[assignedStaffColumn]] = await pool.query(`
+    SELECT COUNT(*) AS column_count
+    FROM information_schema.columns
+    WHERE table_schema = DATABASE()
+      AND table_name = 'support_tickets'
+      AND column_name = 'assigned_staff_id'
+  `);
+  if (!Number(assignedStaffColumn.column_count)) {
+    await pool.query(`
+      ALTER TABLE support_tickets
+      ADD COLUMN assigned_staff_id BIGINT UNSIGNED NULL,
+      ADD INDEX idx_support_tickets_assigned_staff (assigned_staff_id, updated_at)
+    `);
+  }
   await pool.query(`
     CREATE TABLE IF NOT EXISTS support_messages (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -76,6 +92,26 @@ async function initializeDatabase() {
       expires BIGINT UNSIGNED NOT NULL,
       data MEDIUMTEXT NOT NULL,
       INDEX idx_support_sessions_expires (expires)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS support_notifications (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      recipient_user_id BIGINT UNSIGNED NOT NULL,
+      actor_user_id BIGINT UNSIGNED NULL,
+      ticket_id BIGINT UNSIGNED NOT NULL,
+      type VARCHAR(32) NOT NULL,
+      message VARCHAR(250) NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      read_at TIMESTAMP NULL DEFAULT NULL,
+      INDEX idx_support_notifications_recipient_read_created
+        (recipient_user_id, read_at, created_at),
+      CONSTRAINT fk_support_notifications_recipient
+        FOREIGN KEY (recipient_user_id) REFERENCES support_users(id) ON DELETE CASCADE,
+      CONSTRAINT fk_support_notifications_actor
+        FOREIGN KEY (actor_user_id) REFERENCES support_users(id) ON DELETE SET NULL,
+      CONSTRAINT fk_support_notifications_ticket
+        FOREIGN KEY (ticket_id) REFERENCES support_tickets(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
   await pool.query(`

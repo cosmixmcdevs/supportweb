@@ -3,6 +3,7 @@ require('dotenv').config();
 const { randomBytes } = require('node:crypto');
 const bcrypt = require('bcryptjs');
 const { pool, initializeDatabase } = require('./database');
+const { logAudit } = require('./audit-log');
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const usernamePattern = /^[A-Za-z0-9_]{3,16}$/;
@@ -46,13 +47,21 @@ async function createOwnerAccount(rawEmail, username, suppliedPassword) {
     );
   }
 
-  return {
+  const account = {
     email,
     username,
     existing: Boolean(existingUser),
     temporaryPassword: !existingUser && !suppliedPassword ? password : null,
     passwordWasSet: Boolean(suppliedPassword),
   };
+  logAudit(existingUser ? 'owner.promoted' : 'account.created', {
+    userId: existingUser ? existingUser.id : undefined,
+    username,
+    role: 'Owner',
+    source: 'owner_command',
+    passwordReset: Boolean(existingUser && suppliedPassword),
+  });
+  return account;
 }
 
 module.exports = { createOwnerAccount };
